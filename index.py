@@ -28,6 +28,7 @@
 
 import asyncio
 import base64
+import datetime
 import hashlib
 import json
 import logging
@@ -48,8 +49,9 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 
-VERSION = "5.0.0"
-DEFAULT_GAS_URL = "https://script.google.com/macros/s/AKfycbxXuZVVG4VFZK5yCiuuRLJsT3PbyUwaXtgDhj2LTI3-ek2z9C-wERUoBiIPRzdvMKolNw/exec"
+VERSION = "6.0.0"
+DEFAULT_GAS_SECRET = "50301fcf414c418d9b20bf51e7a40ab2df49cbe3f1e94ad18da34f055638a0cc"   # à régénérer dans le GAS après vos tests
+DEFAULT_GAS_URL = "https://script.google.com/macros/s/AKfycbxyPtNsXwvJyBx74JT97WT-FTCLJtSyDjwWHNl3x3JjURi_fb1hMhugdmQl0H9ftH9I7Q/exec"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 log = logging.getLogger("DnK")
@@ -61,16 +63,30 @@ log = logging.getLogger("DnK")
 def load_conf() -> dict:
     conf: Dict[str, Any] = {
         "gas_url": DEFAULT_GAS_URL,
-        "gas_secret": "",
+        "gas_secret": DEFAULT_GAS_SECRET,
         "host": "0.0.0.0",
         "port": 8080,
         "local_dir": "data_local",
         "flush_interval": 3.0,
         "allow_local_fallback": False,
         "web_enabled": True,
+        "sms_token": "",          # jeton de la passerelle SMS (APK) : vide = SMS désactivés
+        "otp_channel": "auto",    # auto | app | sms | both
+        "sms_template": "",       # ex. "DnK : code {code} valable {minutes} min"
+        "sms_max_per_hour": 100,  # plafond anti-abus (coût des SMS)
+        "enforce_verified": False,  # True : AUTH refusé sans numéro vérifié par OTP
+        "message_retention_days": 30,   # messages en attente d'un APK hors ligne : effacés après N jours
+        "retention_days": 7,      # Drive = transit : fichiers/statuts/appels/messages en attente effacés après N jours
+        "otp_per_day": 10,        # seul garde-fou : nombre de codes OTP par numéro et par jour
+        "web_session_days": 30,   # durée de liaison d'un navigateur (QR ou code)
     }
-    path = os.environ.get("DNK_CONF", "dnk_server.conf")
-    if os.path.isfile(path):
+    here = os.path.dirname(os.path.abspath(__file__))
+    base = os.path.splitext(os.path.basename(__file__))[0]
+    candidates = [os.environ.get("DNK_CONF") or "", "dnk_server.conf", os.path.join(here, "dnk_server.conf"),
+                  os.path.join(here, base + ".conf")]   # marche aussi si le fichier est renommé (msg.py -> msg.conf)
+    path = next((c for c in candidates if c and os.path.isfile(c)), "")
+    if path:
+        log.info("Configuration lue : %s", path)
         try:
             with open(path, "r", encoding="utf-8") as f:
                 conf.update(json.load(f))
@@ -79,15 +95,30 @@ def load_conf() -> dict:
     env_map = {
         "DNK_GAS_URL": "gas_url", "DNK_GAS_SECRET": "gas_secret", "DNK_HOST": "host",
         "DNK_PORT": "port", "DNK_LOCAL_DIR": "local_dir", "DNK_FLUSH": "flush_interval",
+        "DNK_SMS_TOKEN": "sms_token", "DNK_OTP_CHANNEL": "otp_channel",
     }
     for env, key in env_map.items():
         if os.environ.get(env):
             conf[key] = os.environ[env]
+    if os.environ.get("PORT") and not os.environ.get("DNK_PORT"):   # Render, Railway, Koyeb, Fly, Heroku…
+        conf["port"] = os.environ["PORT"]
+        if conf.get("host") in ("127.0.0.1", "localhost"):
+            conf["host"] = "0.0.0.0"
+    if os.environ.get("DNK_MESSAGE_RETENTION_DAYS"):
+        conf["message_retention_days"] = float(os.environ["DNK_MESSAGE_RETENTION_DAYS"])
+    if os.environ.get("DNK_RETENTION_DAYS"):
+        conf["retention_days"] = float(os.environ["DNK_RETENTION_DAYS"])
     if os.environ.get("DNK_ALLOW_LOCAL_FALLBACK") == "1":
         conf["allow_local_fallback"] = True
+    if os.environ.get("DNK_ENFORCE_VERIFIED") == "1":
+        conf["enforce_verified"] = True
     if os.environ.get("DNK_WEB") == "0":
         conf["web_enabled"] = False
     conf["port"] = int(conf["port"])
+    conf["retention_days"] = float(conf.get("retention_days") or 7)
+    conf["message_retention_days"] = float(conf.get("message_retention_days") or 30)
+    conf["otp_per_day"] = int(conf.get("otp_per_day") or 10)
+    conf["web_session_days"] = float(conf.get("web_session_days") or 30)
     conf["flush_interval"] = float(conf["flush_interval"])
     return conf
 
@@ -291,6 +322,26 @@ class LocalBackend:
             return []
         return sorted(n for n in os.listdir(p) if os.path.isfile(os.path.join(p, n)) and not n.endswith(".tmp"))
 
+    def list_meta(self, parent: str) -> List[Tuple[str, int]]:
+        p = self._abs(parent)
+        if not os.path.isdir(p):
+            return []
+        return [(n, int(os.path.getmtime(os.path.join(p, n)) * 1000)) for n in sorted(os.listdir(p))
+                if os.path.isfile(os.path.join(p, n)) and not n.endswith(".tmp")]
+
+    def list_folders(self, parent: str) -> List[str]:
+        p = self._abs(parent)
+        if not os.path.isdir(p):
+            return []
+        return sorted(n for n in os.listdir(p) if os.path.isdir(os.path.join(p, n)))
+
+    def delete(self, parent: str, name: str) -> bool:
+        p = self._abs(os.path.join(parent, name))
+        if os.path.isfile(p):
+            os.remove(p)
+            return True
+        return False
+
 
 class DriveBackend:
     """Google Drive API v3 en HTTPS pur (jeton fourni par le GAS)."""
@@ -410,6 +461,30 @@ class DriveBackend:
         r = self._list("'%s' in parents and mimeType!='%s' and trashed=false" % (parent, self.FOLDER))
         return sorted(x["name"] for x in r)
 
+    def list_meta(self, parent: str) -> List[Tuple[str, int]]:
+        r = self._list("'%s' in parents and mimeType!='%s' and trashed=false" % (parent, self.FOLDER),
+                       "files(id,name,createdTime)")
+        out = []
+        for x in r:
+            try:
+                ts = int(datetime.datetime.strptime(x["createdTime"][:19], "%Y-%m-%dT%H:%M:%S")
+                         .replace(tzinfo=datetime.timezone.utc).timestamp() * 1000)
+            except Exception:
+                ts = now_ms()
+            out.append((x["name"], ts))
+        return sorted(out)
+
+    def list_folders(self, parent: str) -> List[str]:
+        r = self._list("'%s' in parents and mimeType='%s' and trashed=false" % (parent, self.FOLDER))
+        return sorted(x["name"] for x in r)
+
+    def delete(self, parent: str, name: str) -> bool:
+        fid = self.find_file(parent, name)
+        if not fid:
+            return False
+        self._call("DELETE", "%s/%s?supportsAllDrives=true" % (self.API, fid))
+        return True
+
 
 # =============================================================================
 #  STORE : documents JSON en cache + écriture différée + journal anti-perte
@@ -433,7 +508,7 @@ class Store:
         self.flush_lock = asyncio.Lock()
         self.journal_path = journal_path
         self.journal = None
-        self.spool_dir = journal_path + ".spool"
+        self.spool_dir = (journal_path + ".spool") if journal_path else None   # None = aucun fichier local
         self.blobs: Dict[str, bytes] = {}
         self.last_flush_ok = time.time()
         self.flush_errors = 0
@@ -447,6 +522,8 @@ class Store:
 
     async def init(self):
         self.root_id = await run_blocking(self.b.ensure_root)
+        if not self.journal_path:
+            return   # mode Drive : rien n'est jamais écrit sur le disque local
         os.makedirs(self.spool_dir, exist_ok=True)
         # blobs en attente (reprise après arrêt brutal)
         for fn in os.listdir(self.spool_dir):
@@ -580,9 +657,39 @@ class Store:
                 names.append(d["name"])
         return sorted(names)
 
+    async def list_meta(self, dirpath: str) -> List[Tuple[str, int]]:
+        folder = await self._folder(dirpath, create=False)
+        return await run_blocking(self.b.list_meta, folder) if folder is not None else []
+
+    async def list_subdirs(self, dirpath: str) -> List[str]:
+        folder = await self._folder(dirpath, create=False)
+        return await run_blocking(self.b.list_folders, folder) if folder is not None else []
+
+    async def delete_file(self, path: str) -> bool:
+        """Supprime un document ou un blob (mémoire + backend). Idempotent."""
+        self.cache.pop(path, None)
+        self.blobs.pop(path, None)
+        h = hashlib.sha1(path.encode()).hexdigest()
+        for ext in (".bin", ".meta") if self.spool_dir else ():
+            try:
+                os.remove(os.path.join(self.spool_dir, h + ext))
+            except OSError:
+                pass
+        dirpath, _, name = path.rpartition("/")
+        folder = await self._folder(dirpath, create=False)
+        if folder is None:
+            return False
+        try:
+            return bool(await run_blocking(self.b.delete, folder, name))
+        except Exception as e:
+            log.warning("Suppression %s : %s", path, e)
+            return False
+
     # -- blobs (fichiers, avatars) --------------------------------------------
     def put_blob(self, path: str, data: bytes):
         self.blobs[path] = data
+        if not self.spool_dir:
+            return
         h = hashlib.sha1(path.encode()).hexdigest()
         with open(os.path.join(self.spool_dir, h + ".bin"), "wb") as f:
             f.write(data)
@@ -630,7 +737,7 @@ class Store:
                         await run_blocking(self.b.create, folder, name, data)
                     self.blobs.pop(p, None)
                     h = hashlib.sha1(p.encode()).hexdigest()
-                    for ext in (".bin", ".meta"):
+                    for ext in (".bin", ".meta") if self.spool_dir else ():
                         try:
                             os.remove(os.path.join(self.spool_dir, h + ext))
                         except OSError:
@@ -697,6 +804,9 @@ class Conn:
         self.writer = writer
         self.uid: Optional[str] = None
         self.kind = "apk"
+        self.role = "user"          # user | sms_gateway
+        self.device_id = ""
+        self.ip = ""
         self.lock = asyncio.Lock()
         self.alive = True
         self.last_rx = time.time()
@@ -784,19 +894,52 @@ class Hub:
         self.phone_tail: Dict[str, str] = {}
         self.call_queue: Dict[str, List[Tuple[float, dict]]] = {}
         self.calls: Dict[str, dict] = {}
-        self.web_otp: Dict[str, dict] = {}
+        self.otps: Dict[str, dict] = {}
+        self.otp_proofs: Dict[str, Tuple[str, float]] = {}
         self.web_sessions: Dict[str, Tuple[str, float]] = {}
         self.otp_requests: Dict[str, List[float]] = {}
         self.fcm_warned = 0.0
         self.counter = 0
+        self.last_purge: dict = {}
+        self.fcm_last: dict = {}
+        self.pending_known: Set[str] = set()
+        self.call_handlers: Dict[Tuple[str, str], str] = {}
+        self.qr: Dict[str, dict] = {}
 
     # ---- démarrage ----------------------------------------------------------
     async def load(self):
         self.users = await self.store.read("index/users.json", dict)
         self.fcm_tokens = await self.store.read("index/fcm_tokens.json", dict)
+        for h, v in list((await self.store.read("index/web_sessions.json", dict)).items()):
+            if isinstance(v, list) and len(v) == 2 and v[1] > time.time():
+                self.web_sessions[h] = (v[0], v[1])
         for uid, u in self.users.items():
             self._index_phone(uid, u.get("phone", ""))
         log.info("Index chargé : %d utilisateur(s), %d jeton(s) FCM", len(self.users), len(self.fcm_tokens))
+
+    @staticmethod
+    def _tok_hash(token: str) -> str:
+        return hashlib.sha256(str(token or "").encode()).hexdigest()
+
+    async def create_web_session(self, uid: str) -> str:
+        token = secrets.token_urlsafe(24)
+        exp = time.time() + CONF["web_session_days"] * 86400
+        h = self._tok_hash(token)
+        self.web_sessions[h] = (uid, exp)
+        await self.store.setkey("index/web_sessions.json", h, [uid, exp])
+        for k in [k for k, (_, e) in self.web_sessions.items() if e < time.time()]:
+            self.web_sessions.pop(k, None)
+            await self.store.delkey("index/web_sessions.json", k)
+        return token
+
+    def check_web_session(self, token: str, uid: str) -> bool:
+        v = self.web_sessions.get(self._tok_hash(token))
+        return bool(v and v[0] == uid and v[1] > time.time())
+
+    async def drop_web_session(self, token: str):
+        h = self._tok_hash(token)
+        if self.web_sessions.pop(h, None) is not None:
+            await self.store.delkey("index/web_sessions.json", h)
 
     def _index_phone(self, uid: str, phone: str):
         d = phone_digits(phone) or phone_digits(uid)
@@ -814,13 +957,18 @@ class Hub:
         return uid
 
     def online_ids(self) -> List[str]:
-        return [u for u, s in self.conns.items() if s]
+        return [u for u, s in self.conns.items() if any(c.kind != "web" for c in s)]
 
     # ---- envoi ---------------------------------------------------------------
-    async def deliver(self, uid: str, data: dict) -> bool:
-        """Envoi temps réel à toutes les sessions de l'utilisateur. True si au moins une a reçu."""
+    def has_apk(self, uid: str) -> bool:
+        return any(c.kind != "web" and c.alive for c in self.conns.get(self.resolve(uid), ()))
+
+    async def deliver(self, uid: str, data: dict, kinds: Optional[str] = None, exclude: Optional["Conn"] = None) -> bool:
+        """Envoi temps réel aux sessions de l'utilisateur (kinds : None=toutes, "apk", "web").
+        True si au moins une session a reçu."""
         uid = self.resolve(uid)
-        socks = list(self.conns.get(uid, ()))
+        socks = [c for c in self.conns.get(uid, ())
+                 if c is not exclude and (kinds is None or (kinds == "web") == (c.kind == "web"))]
         if not socks:
             return False
         text = json.dumps(data, ensure_ascii=False)
@@ -876,9 +1024,15 @@ class Hub:
         for k, v in data.items():
             if k in HEAVY_KEYS or v is None or isinstance(v, (dict, list)):
                 continue
+            # clés réservées par FCM : "message_type", "from", "notification", préfixes "google"/"gcm" -> HTTP 400
+            if k in ("message_type", "from", "notification") or k.startswith(("google", "gcm")):
+                continue
             out[k] = str(v)
-        if out.get("message_type"):
-            out["media_type"] = out["message_type"]
+        if data.get("message_type"):
+            out["media_type"] = str(data["message_type"])
+        if out.get("type") == "CALL_OFFER":
+            out.setdefault("sender_id", out.get("caller_id", ""))
+            out.setdefault("caller_name", out.get("sender_name") or out.get("caller_id", ""))
         if out.get("type") == "ADMIN_SYSTEM_MESSAGE":
             out["type"] = "RECEIVE_MESSAGE"
         # limite FCM : 4 Ko de données
@@ -907,14 +1061,15 @@ class Hub:
                                               "Content-Type": "application/json"}, body, timeout=15)
         try:
             status, resp = await run_blocking(_send)
+            self.fcm_last = {"at": now_ms(), "status": status, "detail": resp[:300].decode("utf-8", "replace")}
             if status == 200:
                 log.info("FCM envoyé à %s", uid)
-            elif status in (400, 404) and (b"UNREGISTERED" in resp or b"INVALID_ARGUMENT" in resp):
+            elif status == 404 or (status == 400 and (b"UNREGISTERED" in resp or b"not a valid FCM registration token" in resp)):
                 log.info("Jeton FCM périmé supprimé pour %s", uid)
                 self.fcm_tokens.pop(uid, None)
                 await self.store.delkey("index/fcm_tokens.json", uid)
-            else:
-                log.warning("FCM HTTP %s : %s", status, resp[:200])
+            else:   # config (SENDER_ID_MISMATCH, permission…) ou charge utile : on garde le jeton
+                log.warning("FCM HTTP %s pour %s : %s", status, uid, resp[:300])
         except Exception as e:
             log.warning("FCM erreur : %s", e)
 
@@ -926,8 +1081,9 @@ class Hub:
         last = data.get("last_name") or data.get("nom") or u.get("nom", "")
         handle = data.get("handle") or u.get("handle", "")
         name = data.get("name") or u.get("name", "")
-        new = {"phone": phone, "prenom": first, "nom": last, "handle": handle, "name": name,
-               "first_seen": u.get("first_seen", now_ms()), "last_seen": now_ms()}
+        new = dict(u)  # conserve avatar_hash, phone_verified, etc.
+        new.update({"phone": phone, "prenom": first, "nom": last, "handle": handle, "name": name,
+                    "first_seen": u.get("first_seen", now_ms()), "last_seen": now_ms()})
         changed = any(new[k] != u.get(k) for k in ("phone", "prenom", "nom", "handle", "name")) or not u
         self.users[uid] = new
         self._index_phone(uid, phone)
@@ -959,23 +1115,20 @@ class Hub:
             "last_name": last, "handle": u.get("handle", ""),
             "avatar_base64": await self.avatar_of(uid), "timestamp": now_ms()}
 
-    # ---- persistance des messages ---------------------------------------------------
-    def conv_key(self, ev: dict, me: str) -> str:
-        rid = ev.get("receiver_id") or ""
-        cid = ev.get("conversation_id") or ""
-        if ev.get("is_group") or rid.startswith("group_") or cid.startswith("group_"):
-            return rid if rid.startswith("group_") else (cid or rid)
-        return ev.get("receiver_id") if ev.get("sender_id") == me else ev.get("sender_id")
+    # ---- Drive = transit : on ne garde que ce qui attend un destinataire hors ligne ---------------
+    @staticmethod
+    def pending_path(uid: str) -> str:
+        return "users/%s/index/pending.json" % safe_name(uid)
 
-    async def persist_message(self, ev: dict, participants: List[str]):
-        """ev : événement RECEIVE_MESSAGE (avec éventuels fichiers en base64)."""
+    async def stash_message(self, ev: dict) -> dict:
+        """Prépare un message à mettre en attente (fichier -> dossier de l'expéditeur, horodaté pour la purge)."""
         mid = ev.get("message_id") or uuid.uuid4().hex
         ts = int(ev.get("created_at") or ev.get("timestamp") or now_ms())
         stored = {k: v for k, v in ev.items() if k not in HEAVY_KEYS}
         b64 = ev.get("file_base64")
         if b64 and isinstance(b64, str):
-            ref = "users/%s/fichiers/%s_%s_%s" % (safe_name(ev.get("sender_id", "")), safe_name(mid),
-                                                  secrets.token_hex(4), safe_name(ev.get("file_name") or "fichier"))
+            ref = "users/%s/fichiers/%d_%s_%s" % (safe_name(ev.get("sender_id", "")), ts, safe_name(mid)[:40],
+                                                  safe_name(ev.get("file_name") or "fichier"))
             try:
                 self.store.put_blob(ref, base64.b64decode(b64))
                 stored["file_ref"] = ref
@@ -984,83 +1137,109 @@ class Hub:
         stored["type"] = "RECEIVE_MESSAGE"
         stored["message_id"] = mid
         stored["created_at"] = ts
-        for uid in participants:
-            key = self.conv_key(stored, uid)
-            rec = {"event_id": mid, "type": "RECEIVE_MESSAGE", "user_id": uid, "conv": key,
-                   "sender_id": stored.get("sender_id"), "receiver_id": stored.get("receiver_id"),
-                   "timestamp": ts, "raw_json": json.dumps(stored, ensure_ascii=False)}
-            await self.store.append("users/%s/messages/%s.json" % (safe_name(uid), day_of(ts)),
-                                    rec, key="event_id")
-            await self.update_conversation(uid, key, stored, incoming=(uid != stored.get("sender_id")))
+        stored["queued_at"] = now_ms()
         return stored
 
-    async def update_conversation(self, uid: str, key: str, ev: dict, incoming: bool):
-        if not key:
-            return
-        path = "users/%s/index/conversations.json" % safe_name(uid)
-        convs = await self.store.read(path, dict)
-        c = dict(convs.get(key, {}))
-        is_group = bool(ev.get("is_group")) or key.startswith("group_")
-        label = ev.get("content") or ("[%s]" % ev.get("message_type", "TEXT"))
-        c.update({"id": key, "is_group": is_group, "last_message": str(label)[:200],
-                  "last_ts": ev.get("created_at"), "last_sender": ev.get("sender_id")})
-        if is_group:
-            if ev.get("group_name"):
-                c["name"] = ev["group_name"]
-            if ev.get("member_ids"):
-                c["members"] = ev["member_ids"]
-        elif incoming and ev.get("sender_name"):
-            c["name"] = ev["sender_name"]
-        if incoming:
-            c["unread"] = int(c.get("unread", 0)) + 1
-        await self.store.setkey(path, key, c)
+    async def queue_pending(self, uid: str, stored: dict, sync_out: bool = False):
+        item = dict(stored)
+        if sync_out:
+            item["type"] = "SYNC_OUTGOING"
+            item["sync_out"] = True
+        self.pending_known.add(uid)
+        await self.store.append(self.pending_path(uid), item, key="message_id", max_len=1000)
 
-    async def queue_pending(self, uid: str, stored: dict):
-        await self.store.append("users/%s/index/pending.json" % safe_name(uid), stored,
-                                key="message_id", max_len=1000)
+    async def drop_pending(self, uid: str, ids) -> bool:
+        ids = set(ids)
+        if uid not in self.pending_known:
+            return False
+        path = self.pending_path(uid)
+        cur = await self.store.read(path, list)
+        new = [x for x in cur if x.get("message_id") not in ids]
+        if len(new) == len(cur):
+            return False
+        await self.store.set(path, new)
+        if not new:
+            self.pending_known.discard(uid)
+        return True
 
-    async def flush_pending(self, conn: Conn, uid: str):
-        path = "users/%s/index/pending.json" % safe_name(uid)
-        items = await self.store.read(path, list)
+    async def flush_pending(self, conn: "Conn", uid: str):
+        """Livre à l'APK ce qui l'attendait. Les messages restent en attente jusqu'à l'accusé de l'APK
+        (MESSAGE_DELIVERED) ; les copies de synchronisation (SYNC_OUTGOING) sont retirées après envoi."""
+        items = list(await self.store.read(self.pending_path(uid), list))
         if not items:
             return
-        batch = list(items)
-        await self.store.set(path, [])
-        log.info("Livraison de %d message(s) en attente à %s", len(batch), uid)
-        for st in batch:
+        self.pending_known.add(uid)
+        log.info("Livraison de %d message(s) en attente à %s", len(items), uid)
+        sent_sync = set()
+        for st in items:
             ev = dict(st)
+            ev.pop("queued_at", None)
             ref = ev.get("file_ref")
             if ref and not ev.get("file_base64"):
                 b = await self.store.get_blob(ref)
                 if b:
                     ev["file_base64"] = base64.b64encode(b).decode()
             if not await conn.send(ev):
-                await self.queue_pending(uid, st)
-
-    # ---- historique / restauration -------------------------------------------------------
-    async def collect_events(self, uid: str, conv: Optional[str] = None, before: int = 0,
-                             limit: int = 1000) -> List[dict]:
-        base = "users/%s/messages" % safe_name(uid)
-        names = [n for n in await self.store.list_dir(base) if n.endswith(".json")]
-        out: List[dict] = []
-        deleted: Set[str] = set()
-        for n in sorted(names, reverse=True):
-            events = await self.store.read("%s/%s" % (base, n), list)
-            for e in reversed(events):
-                if e.get("type") == "MESSAGE_DELETED":
-                    deleted.add(e.get("target_id"))
-                    continue
-                if e.get("event_id") in deleted:
-                    continue
-                if conv and e.get("conv") != conv:
-                    continue
-                if before and e.get("timestamp", 0) >= before:
-                    continue
-                out.append(e)
-            if len(out) >= limit:
                 break
-        out.sort(key=lambda e: e.get("timestamp", 0), reverse=True)
-        return out[:limit]
+            if st.get("sync_out"):
+                sent_sync.add(st.get("message_id"))
+        if sent_sync:
+            await self.drop_pending(uid, sent_sync)
+
+    # ---- purge : au-delà de la rétention, seul le dossier utilisateur + son profil subsistent -------
+    async def purge_once(self) -> int:
+        cutoff = now_ms() - int(CONF["retention_days"] * 86400000)          # fichiers, statuts, appels
+        mcutoff = now_ms() - int(CONF["message_retention_days"] * 86400000)  # messages en attente
+        n = 0
+        uids = {safe_name(u) for u in self.users} | set(await self.store.list_subdirs("users"))
+        for su in sorted(uids):
+            base = "users/%s" % su
+            for sub in ("fichiers", "statuts", "messages", "appels", "index"):
+                try:
+                    meta = await self.store.list_meta("%s/%s" % (base, sub))
+                except Exception as e:
+                    log.warning("Purge %s/%s : %s", base, sub, e)
+                    continue
+                names = {nm for nm, _ in meta}
+                for nm, ts in meta:
+                    if nm in ("statuts.json", "journal.json", "pending.json") or sub == "index":
+                        continue
+                    if ts < (mcutoff if sub == "messages" else cutoff) and await self.store.delete_file("%s/%s/%s" % (base, sub, nm)):
+                        n += 1
+                p = "%s/statuts/statuts.json" % base
+                if "statuts.json" in names and sub == "statuts":
+                    lst = await self.store.read(p, list)
+                    keep = [x for x in lst if (x.get("created_at") or 0) >= cutoff]
+                    if len(keep) != len(lst):
+                        await self.store.set(p, keep)
+                        n += len(lst) - len(keep)
+                p = "%s/appels/journal.json" % base
+                if "journal.json" in names and sub == "appels":
+                    j = await self.store.read(p, dict)
+                    for k in [k for k, r in j.items() if (r.get("started_at") or 0) < cutoff]:
+                        await self.store.delkey(p, k)
+                        n += 1
+                p = self.pending_path(su)
+                if "pending.json" in names and sub == "index":
+                    lst = await self.store.read(p, list)
+                    keep = [x for x in lst if (x.get("queued_at") or x.get("created_at") or 0) >= mcutoff]
+                    if len(keep) != len(lst):
+                        await self.store.set(p, keep)
+                        n += len(lst) - len(keep)
+            await asyncio.sleep(0.05)
+        self.last_purge = {"at": now_ms(), "deleted": n}
+        if n:
+            log.info("Purge (> %s j) : %d élément(s) supprimé(s)", CONF["retention_days"], n)
+        return n
+
+    async def purge_loop(self):
+        await asyncio.sleep(45)
+        while True:
+            try:
+                await self.purge_once()
+            except Exception as e:
+                log.error("purge : %s", e)
+            await asyncio.sleep(6 * 3600)
 
     def known_account(self, uid: str) -> Optional[str]:
         if uid in self.users:
@@ -1077,14 +1256,25 @@ class Hub:
             profile = {"user_id": actual, "nom": u.get("nom", ""), "prenom": u.get("prenom", ""),
                        "handle": u.get("handle", ""), "phone": u.get("phone", ""),
                        "is_blocked": 0, "block_reason": ""}
-            events = list(reversed(await self.collect_events(actual, limit=1000)))
+            events = []   # Drive = transit : aucun historique côté serveur (les messages en attente arrivent à l'AUTH)
         return {"type": "ACCOUNT_RESTORE_RESPONSE", "target_user_id": requested,
                 "user_id": actual or requested, "is_blocked": False, "block_reason": "",
                 "profile": profile, "events_count": len(events), "events": events,
                 "timestamp": now_ms()}
 
     # ---- appels -------------------------------------------------------------------------
-    async def log_call(self, call_id: str, data: dict, status: str):
+    async def deliver_call(self, uid: str, data: dict, cid: str) -> bool:
+        """Signalisation d'un appel en cours : uniquement vers l'appareil qui l'a pris (sinon toutes les sessions)."""
+        uid = self.resolve(uid)
+        hid = self.call_handlers.get((cid, uid)) if cid else None
+        if hid:
+            text = json.dumps(data, ensure_ascii=False)
+            for c in list(self.conns.get(uid, ())):
+                if c.id == hid:
+                    return await c.send_raw_text(text)
+        return await self.deliver(uid, data)
+
+    async def log_call(self, call_id: str, data: dict, status: str, origin: str = ""):
         if not call_id:
             return
         rec = self.calls.get(call_id)
@@ -1095,7 +1285,7 @@ class Hub:
             parts = {data.get("caller_id")} | ({data.get("receiver_id")} if not data.get("is_group") else set(members))
             rec = {"call_id": call_id, "caller_id": data.get("caller_id"), "receiver_id": data.get("receiver_id"),
                    "call_type": data.get("call_type", "VOICE"), "is_group": bool(data.get("is_group")),
-                   "started_at": now_ms(), "participants": [p for p in parts if p]}
+                   "started_at": now_ms(), "participants": [p for p in parts if p], "origin": origin}
             self.calls[call_id] = rec
         rec["status"] = status
         rec["updated_at"] = now_ms()
@@ -1105,6 +1295,11 @@ class Hub:
             rec["duration_s"] = int((now_ms() - rec["answered_at"]) / 1000)
         for p in rec["participants"]:
             await self.store.setkey("users/%s/appels/journal.json" % safe_name(p), call_id, rec)
+            # synchro du journal d'appels : le web de chaque participant ; l'APK de l'appelant si l'appel vient du web
+            sync = dict(rec, type="CALL_LOG_SYNC", user_id=p)
+            await self.deliver(p, sync, kinds="web")
+            if rec.get("origin") == "web" and p == rec.get("caller_id"):
+                await self.deliver(p, sync, kinds="apk")
         if len(self.calls) > 2000:
             for k in list(self.calls)[:500]:
                 self.calls.pop(k, None)
@@ -1429,6 +1624,18 @@ input,textarea,select{font:inherit;color:var(--text)}
   .back{display:inline-flex}
   .fab{bottom:76px}
 }
+
+.seg{display:flex;background:var(--input);border-radius:12px;padding:3px;margin:0 0 14px}
+.seg button{flex:1;border:0;background:none;color:var(--text2);padding:9px;border-radius:10px;font-weight:600;cursor:pointer}
+.seg button.on{background:var(--surface);color:var(--text);box-shadow:var(--shadow)}
+.qrbox{background:#fff;border-radius:16px;padding:8px;display:flex;justify-content:center;position:relative;margin-bottom:10px}
+.qrbox canvas{width:240px;height:240px;max-width:100%}
+#banner{padding:7px 14px;font-size:12px;background:var(--pc);color:var(--onpc)}
+#banner.warn{background:#FEF3C7;color:#78350F}
+.stp{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0 10px}
+.stp button{border:1px solid var(--border);background:var(--input);color:var(--text);padding:7px 12px;border-radius:18px;cursor:pointer}
+.stp button.on{background:var(--primary);color:var(--onprimary)}
+.stbg video,.stbg audio{max-width:100%;border-radius:16px}
 </style>
 </head>
 <body>
@@ -1438,11 +1645,16 @@ input,textarea,select{font:inherit;color:var(--text)}
   <div class="lcard">
     <div class="logo"><svg viewBox="0 0 64 64"><path d="M14 16h36v26H31l-9 9v-9h-8z"/></svg></div>
     <h1>DnK Messenger</h1>
-    <p id="lsub">Version web — connectez-vous avec le numéro de votre téléphone.</p>
-    <div id="l1">
+    <p id="lsub">Version web — liez ce navigateur à votre compte DnK Messenger.</p>
+    <div id="ltabs" class="seg"><button id="tQr" class="on">Code QR</button><button id="tPh">Numéro</button></div>
+    <div id="lq">
+      <div class="qrbox"><canvas id="qr" width="480" height="480"></canvas></div>
+      <div class="hint">Sur votre téléphone : ouvrez DnK Messenger → Paramètres → <b>Lier un appareil web</b>, puis scannez ce code.</div>
+    </div>
+    <div id="l1" class="hide">
       <input id="phone" class="field" type="tel" inputmode="tel" autocomplete="tel" placeholder="Numéro (ex. 06 123 45 67)">
       <button id="bSend" class="btn">Recevoir le code</button>
-      <div class="hint">Un code à 6 chiffres sera envoyé dans l'application DnK Messenger de votre téléphone.</div>
+      <div class="hint">Un code à 6 chiffres vous sera envoyé par SMS ou dans l'application DnK Messenger de votre téléphone.</div>
     </div>
     <div id="l2" class="hide">
       <input id="code" class="field mono" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="Code à 6 chiffres">
@@ -1462,6 +1674,7 @@ input,textarea,select{font:inherit;color:var(--text)}
       <span class="dot" id="conn" title="Connexion"></span>
       <button class="ib" id="bTheme" title="Thème"><svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9c0-.5 0-.9-.1-1.3A5.5 5.5 0 0 1 12 3z"/></svg></button>
     </div>
+    <div id="banner" class="hide"></div>
     <div id="list"></div>
     <button class="fab" id="fab" title="Nouveau"><svg viewBox="0 0 24 24"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6z"/></svg></button>
     <nav class="tabs">
@@ -1573,8 +1786,189 @@ var S={
   ws:null,open:false,authed:false,retry:0,hb:null,
   convs:{},cur:null,msgs:{},loaded:{},reqs:{},rid:0,
   files:{},tab:'chats',statuses:[],calls:[],lookup:{},
-  loginPhone:'',typingT:null
+  loginPhone:'',typingT:null,
+  lastSync:0,phoneOnline:null,syncing:false,lim:{},qrOn:true,qrT:null
 };
+var isReady=true,readyQ=[];
+
+/* =========================== stockage local (IndexedDB) =========================== */
+var DB={db:null,name:'',
+  open:function(uid){return new Promise(function(res){
+    DB.name='dnk_'+uid;
+    try{var r=indexedDB.open(DB.name,1);
+      r.onupgradeneeded=function(){r.result.createObjectStore('kv');};
+      r.onsuccess=function(){DB.db=r.result;res();};r.onerror=function(){res();};
+    }catch(e){res();}});},
+  get:function(k){return new Promise(function(res){if(!DB.db)return res(undefined);
+    try{var q=DB.db.transaction('kv').objectStore('kv').get(k);q.onsuccess=function(){res(q.result);};q.onerror=function(){res();};}catch(e){res();}});},
+  set:function(k,v){if(!DB.db)return;try{DB.db.transaction('kv','readwrite').objectStore('kv').put(v,k);}catch(e){}},
+  wipe:function(){try{if(DB.db)DB.db.close();DB.db=null;if(DB.name)indexedDB.deleteDatabase(DB.name);}catch(e){}}
+};
+var saveT={};
+function later(k,fn){clearTimeout(saveT[k]);saveT[k]=setTimeout(fn,350);}
+function saveConvs(){later('c',function(){DB.set('convs',S.convs);});}
+function saveCalls(){later('l',function(){DB.set('calls',S.calls.slice(0,300));});}
+function saveMsgs(key){later('m'+key,function(){DB.set('m:'+key,(S.msgs[key]||[]).slice(-1000));});}
+function saveMeta(){DB.set('meta',{lastSync:S.lastSync});}
+function loadLocal(){
+  isReady=false;
+  return DB.open(S.uid).then(function(){return Promise.all([DB.get('convs'),DB.get('calls'),DB.get('meta')]);}).then(function(r){
+    S.convs=r[0]||{};S.calls=r[1]||[];S.lastSync=(r[2]||{}).lastSync||0;S.msgs={};
+    return Promise.all(Object.keys(S.convs).map(function(k){return DB.get('m:'+k).then(function(v){S.msgs[k]=v||[];});}));
+  }).then(function(){isReady=true;var q=readyQ;readyQ=[];q.forEach(onMsg);});
+}
+function normMsg(m){
+  m.created_at=m.created_at||m.timestamp||Date.now();
+  if(m.file_base64){var du='data:'+(m.mime_type||'application/octet-stream')+';base64,'+m.file_base64;S.files[m.message_id]=du;DB.set('f:'+m.message_id,du);m.has_file=true;delete m.file_base64;}
+  return m;
+}
+function findMsg(id){for(var k in S.msgs){var l=S.msgs[k];for(var i=0;i<l.length;i++)if(l[i].message_id===id)return l[i];}return null;}
+
+/* =========================== QR code =========================== */
+/* =========================== QR code (encodeur minimal, octets, niveau M) =========================== */
+var QR=(function(){
+  var ECC=[-1,10,16,26,18,24,16,18,22,22,26], BLK=[-1,1,1,1,2,2,4,4,4,5,5];
+  function mul(x,y){var z=0;for(var i=7;i>=0;i--){z=(z<<1)^((z>>>7)*0x11D);z^=((y>>>i)&1)*x;}return z&255;}
+  function rsDiv(deg){var r=[],i,j;for(i=0;i<deg-1;i++)r.push(0);r.push(1);var root=1;
+    for(i=0;i<deg;i++){for(j=0;j<r.length;j++){r[j]=mul(r[j],root);if(j+1<r.length)r[j]^=r[j+1];}root=mul(root,2);}return r;}
+  function rsRem(data,div){var r=div.map(function(){return 0;});
+    data.forEach(function(b){var f=b^r.shift();r.push(0);div.forEach(function(c,i){r[i]^=mul(c,f);});});return r;}
+  function raw(v){var r=(16*v+128)*v+64;if(v>=2){var n=Math.floor(v/7)+2;r-=(25*n-10)*n-55;if(v>=7)r-=36;}return r;}
+  function encode(text){
+    var bytes=[],u=unescape(encodeURIComponent(text)),i,j;for(i=0;i<u.length;i++)bytes.push(u.charCodeAt(i));
+    var ver=1;for(;ver<=10;ver++){var cap=Math.floor(raw(ver)/8)-ECC[ver]*BLK[ver];if(4+(ver>9?16:8)+bytes.length*8<=cap*8)break;}
+    if(ver>10)return null;
+    var bits=[];function put(v,n){for(var k=n-1;k>=0;k--)bits.push((v>>>k)&1);}
+    put(4,4);put(bytes.length,ver>9?16:8);bytes.forEach(function(b){put(b,8);});
+    var capBits=(Math.floor(raw(ver)/8)-ECC[ver]*BLK[ver])*8;
+    for(i=0;i<4&&bits.length<capBits;i++)bits.push(0);while(bits.length%8)bits.push(0);
+    for(var pad=0xEC;bits.length<capBits;pad^=0xEC^0x11)put(pad,8);
+    var data=[];for(i=0;i<bits.length;i+=8){var b=0;for(j=0;j<8;j++)b=(b<<1)|bits[i+j];data.push(b);}
+    var nb=BLK[ver],el=ECC[ver],rc=Math.floor(raw(ver)/8),ns=nb-rc%nb,sl=Math.floor(rc/nb),blocks=[],k=0,div=rsDiv(el);
+    for(i=0;i<nb;i++){var d=data.slice(k,k+sl-el+(i<ns?0:1));k+=d.length;var e=rsRem(d,div);if(i<ns)d.push(0);blocks.push(d.concat(e));}
+    var out=[];for(i=0;i<blocks[0].length;i++)blocks.forEach(function(bl,j){if(i!==sl-el||j>=ns)out.push(bl[i]);});
+    var size=ver*4+17,m=[],fn=[];for(i=0;i<size;i++){m.push(new Array(size).fill(false));fn.push(new Array(size).fill(false));}
+    function set(x,y,v){m[y][x]=v;fn[y][x]=true;}
+    for(i=0;i<size;i++){set(6,i,i%2===0);set(i,6,i%2===0);}
+    function finder(cx,cy){for(var dy=-4;dy<=4;dy++)for(var dx=-4;dx<=4;dx++){var dist=Math.max(Math.abs(dx),Math.abs(dy)),x=cx+dx,y=cy+dy;if(x>=0&&x<size&&y>=0&&y<size)set(x,y,dist!==2&&dist!==4);}}
+    finder(3,3);finder(size-4,3);finder(3,size-4);
+    var pos=[];if(ver>1){var na=Math.floor(ver/7)+2,step=Math.ceil((ver*4+4)/(na*2-2))*2;pos=[6];for(var p=size-7;pos.length<na;p-=step)pos.splice(1,0,p);}
+    pos.forEach(function(a,ia){pos.forEach(function(b,ib){if((ia===0&&ib===0)||(ia===0&&ib===pos.length-1)||(ia===pos.length-1&&ib===0))return;
+      for(var dy=-2;dy<=2;dy++)for(var dx=-2;dx<=2;dx++)set(a+dx,b+dy,Math.max(Math.abs(dx),Math.abs(dy))!==1);});});
+    function bit(x,n){return((x>>>n)&1)!==0;}
+    function format(mask){var dd=(0<<3)|mask,r=dd;for(var q=0;q<10;q++)r=(r<<1)^((r>>>9)*0x537);var bs=((dd<<10)|r)^0x5412,t;
+      for(t=0;t<=5;t++)set(8,t,bit(bs,t));set(8,7,bit(bs,6));set(8,8,bit(bs,7));set(7,8,bit(bs,8));for(t=9;t<15;t++)set(14-t,8,bit(bs,t));
+      for(t=0;t<8;t++)set(size-1-t,8,bit(bs,t));for(t=8;t<15;t++)set(8,size-15+t,bit(bs,t));set(8,size-8,true);}
+    format(0);
+    if(ver>=7){var rr=ver;for(i=0;i<12;i++)rr=(rr<<1)^((rr>>>11)*0x1F25);var vb=(ver<<12)|rr;
+      for(i=0;i<18;i++){var bt=bit(vb,i),a=size-11+i%3,b2=Math.floor(i/3);set(a,b2,bt);set(b2,a,bt);}}
+    var idx=0;for(var right=size-1;right>=1;right-=2){if(right===6)right=5;
+      for(var vert=0;vert<size;vert++)for(j=0;j<2;j++){var x=right-j,up=((right+1)&2)===0,y=up?size-1-vert:vert;
+        if(!fn[y][x]&&idx<out.length*8){m[y][x]=bit(out[idx>>>3],7-(idx&7));idx++;}}}
+    for(var yy=0;yy<size;yy++)for(var xx=0;xx<size;xx++)if(!fn[yy][xx]&&(xx+yy)%2===0)m[yy][xx]=!m[yy][xx];
+    return m;
+  }
+  function draw(canvas,text){
+    var m=encode(text);if(!m)return false;var n=m.length,q=4,sc=Math.floor(canvas.width/(n+q*2)),off=Math.floor((canvas.width-sc*(n+q*2))/2);
+    var c=canvas.getContext('2d');c.fillStyle='#fff';c.fillRect(0,0,canvas.width,canvas.height);c.fillStyle='#000';
+    for(var y=0;y<n;y++)for(var x=0;x<n;x++)if(m[y][x])c.fillRect(off+(x+q)*sc,off+(y+q)*sc,sc,sc);
+    return true;
+  }
+  return {draw:draw};
+})();
+
+function qrStart(){
+  if(S.token)return;
+  if(S.open)send({type:'QR_LOGIN_START'});else{loginAction=function(){send({type:'QR_LOGIN_START'});};connect();}
+}
+function showQr(d){
+  clearTimeout(S.qrT);
+  if(!QR.draw($('qr'),d.payload))return;
+  S.qrT=setTimeout(function(){if(S.qrOn&&!S.token)qrStart();},Math.max(10,(d.expires_in||120)-8)*1000);
+}
+function loginTab(qr){
+  S.qrOn=qr;$('tQr').classList.toggle('on',qr);$('tPh').classList.toggle('on',!qr);
+  show($('lq'),qr);show($('l1'),!qr);show($('l2'),false);lerr('');
+  if(qr)qrStart();else clearTimeout(S.qrT);
+}
+
+/* =========================== synchronisation avec l'APK =========================== */
+function setBanner(){
+  var b=$('banner'),t='',warn=false;
+  if(S.phoneOnline===false){t="Téléphone hors ligne — l'historique se mettra à jour à son retour.";warn=true;}
+  else if(S.syncing)t='Synchronisation avec votre téléphone…';
+  b.textContent=t;b.classList.toggle('warn',warn);show(b,!!t);
+}
+var syncT=null;
+function requestSync(force){
+  clearTimeout(syncT);
+  syncT=setTimeout(function(){
+    if(!S.authed)return;
+    S.syncing=true;setBanner();
+    send({type:'SYNC_REQUEST',request_id:'sync'+Date.now(),since:force?0:(S.lastSync||0)});
+    setTimeout(function(){if(S.syncing){S.syncing=false;setBanner();}},45000);
+  },force?0:1200);
+}
+function stOf(x){return String(x||'sent').toLowerCase();}
+function onSnapshot(d){
+  (d.conversations||[]).forEach(function(c){
+    var k=c.key||c.id;if(!k)return;
+    var old=S.convs[k]||{};
+    S.convs[k]=Object.assign({},old,{id:k,name:c.name||old.name,is_group:!!c.is_group,
+      last_message:c.last_message!==undefined?c.last_message:old.last_message,last_ts:c.last_ts||old.last_ts,
+      last_sender:c.last_sender||old.last_sender,unread:c.unread||0,members:c.members||old.members,unread0:0});
+    if(!S.msgs[k])S.msgs[k]=[];
+  });
+  (d.messages||[]).forEach(function(m){
+    var k=m.conv_key;if(!k||!m.message_id)return;
+    var list=S.msgs[k]=S.msgs[k]||[];
+    var mine=!!m.is_from_me;
+    var ex=null;for(var i=0;i<list.length;i++)if(list[i].message_id===m.message_id){ex=list[i];break;}
+    if(ex){if(mine)ex.status=stOf(m.status);if(m.has_file)ex.has_file=true;return;}
+    var n={message_id:m.message_id,conversation_id:k,sender_id:mine?S.uid:(m.sender_id||k),sender_name:m.sender_name||'',
+      receiver_id:mine?(m.receiver_id||k):S.uid,message_type:m.message_type||'TEXT',content:m.content||'',created_at:m.created_at,
+      status:mine?stOf(m.status):'',file_name:m.file_name,mime_type:m.mime_type,file_size:m.file_size,
+      audio_duration_ms:m.audio_duration_ms,has_file:!!m.has_file,sync:true,is_group:!!(S.convs[k]||{}).is_group,
+      reply_to_content:m.reply_to_content};
+    list.push(n);
+  });
+  for(var k in S.msgs){S.msgs[k].sort(function(a,b){return (a.created_at||0)-(b.created_at||0);});saveMsgs(k);}
+  (d.calls||[]).forEach(upsertCall);S.calls.sort(function(a,b){return (b.started_at||0)-(a.started_at||0);});saveCalls();
+  if(d.done){S.syncing=false;S.lastSync=Date.now();saveMeta();setBanner();}
+  saveConvs();renderList();
+  if(S.cur&&!(S.lim[S.cur]===-1))renderMsgs();
+  if(S.tab==='calls')renderCalls();
+}
+function upsertCall(c){
+  if(!c||!c.call_id)return;
+  for(var i=0;i<S.calls.length;i++)if(S.calls[i].call_id===c.call_id){S.calls[i]=Object.assign(S.calls[i],c);return;}
+  S.calls.push(c);
+}
+function onCallLog(d){upsertCall(d);S.calls.sort(function(a,b){return (b.started_at||0)-(a.started_at||0);});saveCalls();if(S.tab==='calls')renderCalls();}
+function onSyncMedia(d){
+  var m=findMsg(d.message_id);if(!m)return;
+  var du='data:'+(d.mime_type||m.mime_type||'application/octet-stream')+';base64,'+d.file_base64;
+  S.files[m.message_id]=du;DB.set('f:'+m.message_id,du);m._fetching=false;
+  if(S.cur)renderMsgs();
+}
+function onOwn(d){
+  var key=convKey(d);if(!key)return;
+  var list=S.msgs[key]=S.msgs[key]||[];
+  if(list.some(function(m){return m.message_id===d.message_id;}))return;
+  var ev=normMsg(Object.assign({},d,{status:'sent'}));
+  list.push(ev);touchConv(key,ev,false);saveMsgs(key);saveConvs();
+  if(S.cur===key)appendMsg(ev);
+  renderList();
+}
+function onReadSync(d){
+  var key=S.convs[d.peer_id]?d.peer_id:(S.convs[d.conversation_id]?d.conversation_id:null);
+  if(key&&S.convs[key].unread){S.convs[key].unread=0;saveConvs();renderList();}
+}
+function onContactProfile(d){
+  var id=d.user_id||d.sender_id;if(!id||id===S.uid||!S.convs[id])return;
+  var nm=d.name||((d.first_name||'')+' '+(d.last_name||'')).trim();
+  if(nm){S.convs[id].name=nm;saveConvs();renderList();if(S.cur===id)$('chName').textContent=nm;}
+}
 
 /* =========================== WebSocket =========================== */
 function wsUrl(){return (location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws';}
@@ -1583,11 +1977,11 @@ function connect(){
   var ws=new WebSocket(wsUrl());S.ws=ws;
   ws.onopen=function(){
     S.open=true;S.retry=0;
-    if(S.token&&S.uid)sendAuth();
+    if(S.token&&S.uid)sendAuth();else if(S.qrOn&&!loginAction)send({type:'QR_LOGIN_START'});
     clearInterval(S.hb);S.hb=setInterval(function(){send({type:'PING'});},20000);
     pendingLoginAction();
   };
-  ws.onmessage=function(e){var d;try{d=JSON.parse(e.data);}catch(x){return;}onMsg(d);};
+  ws.onmessage=function(e){var d;try{d=JSON.parse(e.data);}catch(x){return;}if(!isReady){readyQ.push(d);return;}onMsg(d);};
   ws.onclose=function(){
     S.open=false;S.authed=false;clearInterval(S.hb);setConn(false);
     S.retry++;setTimeout(connect,Math.min(10000,800*S.retry));
@@ -1629,17 +2023,38 @@ function onMsg(d){
   switch(d.type){
     case 'WEB_LOGIN_CODE_SENT':
       $('bSend').disabled=false;show($('l1'),false);show($('l2'),true);$('code').focus();
-      $('lsub').textContent='Entrez le code reçu dans votre application DnK Messenger.';break;
+      $('lsub').textContent=(d.channel||'').indexOf('sms')>=0?'Entrez le code reçu par SMS.':'Entrez le code reçu dans votre application DnK Messenger.';break;
     case 'WEB_LOGIN_ERROR':
       $('bSend').disabled=false;$('bVerify').disabled=false;lerr(d.error);break;
+    case 'QR_LOGIN_CODE':showQr(d);break;
+    case 'QR_LOGIN_ERROR':lerr(d.error);break;
     case 'WEB_LOGIN_OK':
+      clearTimeout(S.qrT);
       S.uid=d.user_id;S.token=d.token;S.me=d.profile||S.me;
       store('dnk_uid',S.uid);store('dnk_tok',S.token);store('dnk_me',JSON.stringify(S.me));
-      sendAuth();break;
+      loadLocal().then(sendAuth);break;
     case 'AUTH_SUCCESS':
       S.authed=true;setConn(true);
       if(!$('app').classList.contains('hide')){refreshAll();}else{enterApp();}
+      requestSync();
       break;
+    case 'DEVICE_STATUS':S.phoneOnline=!!d.phone_online;setBanner();if(d.phone_online&&S.authed)requestSync();break;
+    case 'SYNC_SNAPSHOT':onSnapshot(d);break;
+    case 'SYNC_UNAVAILABLE':
+      if(d.message_id){var fm=findMsg(d.message_id);if(fm)fm._fetching=false;toast('Téléphone hors ligne : média indisponible.');}
+      else{S.syncing=false;S.phoneOnline=false;setBanner();}
+      break;
+    case 'SYNC_MEDIA':onSyncMedia(d);break;
+    case 'SYNC_MEDIA_ERROR':{var fm2=findMsg(d.message_id);if(fm2)fm2._fetching=false;toast('Média introuvable sur le téléphone.');break;}
+    case 'SYNC_OUTGOING':onOwn(d);break;
+    case 'CONVERSATION_READ_SYNC':onReadSync(d);break;
+    case 'PROFILE_SYNC':
+      S.me=Object.assign(S.me,{name:d.name||S.me.name,phone:d.phone||S.me.phone,handle:d.handle||S.me.handle});
+      store('dnk_me',JSON.stringify(S.me));$('meAv').textContent=initials(S.me.name||S.uid);if(S.tab==='me')renderProfile();break;
+    case 'PROFILE_DISCOVERY_RESPONSE':case 'UPDATE_PROFILE':case 'PROFILE_CHANGE':case 'PROFILE_UPDATED':case 'USER_UPDATED':case 'SHARE_CONTACT':onContactProfile(d);break;
+    case 'CALL_LOG_SYNC':onCallLog(d);break;
+    case 'CALL_ANSWERED_ELSEWHERE':if(C&&C.id===d.call_id&&C.dir==='in'&&!C.accepted)endCall(false,'Appel pris sur un autre appareil');break;
+    case 'DELETE_STATUS':S.statuses=S.statuses.filter(function(x){return x.status_id!==d.status_id;});if(S.tab==='status')renderStatuses();break;
     case 'AUTH_FAILED':
       if(d.reason==='WEB_SESSION'){logout(true);}break;
     case 'RECEIVE_MESSAGE':case 'ADMIN_SYSTEM_MESSAGE':onIncoming(d);break;
@@ -1649,7 +2064,7 @@ function onMsg(d){
     case 'MESSAGE_DELETED':removeMsg(d.message_id);break;
     case 'USER_ONLINE':case 'USER_OFFLINE':presence(d);break;
     case 'TYPING':case 'USER_TYPING':onTyping(d);break;
-    case 'NEW_STATUS':if(S.tab==='status')loadStatuses();break;
+    case 'NEW_STATUS':onNewStatus(d);break;
     case 'CALL_OFFER':callIncoming(d);break;
     case 'CALL_ACCEPT':callAccepted(d);break;
     case 'WEBRTC_OFFER':callRtcOffer(d);break;
@@ -1673,14 +2088,7 @@ function avatarEl(name,online,size){
   if(online)a.appendChild(h('span',{class:'on'}));
   return a;
 }
-function loadConvs(){
-  return req('CONVERSATIONS_REQUEST').then(function(r){
-    (r.conversations||[]).forEach(function(c){
-      var old=S.convs[c.id]||{};S.convs[c.id]=Object.assign({},old,c);
-    });
-    renderList();
-  }).catch(function(){});
-}
+function loadConvs(){renderList();return Promise.resolve();}
 function totalUnread(){var n=0;for(var k in S.convs)n+=(S.convs[k].unread||0);return n;}
 function renderList(){
   var box=$('list');box.textContent='';
@@ -1713,7 +2121,7 @@ function onIncoming(ev){
   var list=S.msgs[key]=S.msgs[key]||[];
   if(list.some(function(m){return m.message_id===ev.message_id;}))return;
   ev.created_at=ev.created_at||ev.timestamp||Date.now();
-  list.push(ev);touchConv(key,ev,true);
+  normMsg(ev);list.push(ev);touchConv(key,ev,true);saveMsgs(key);saveConvs();
   send({type:'MESSAGE_DELIVERED',message_id:ev.message_id,sender_id:ev.sender_id,delivered_at:Date.now()});
   if(S.cur===key&&!document.hidden){
     appendMsg(ev);markRead(key,[ev]);
@@ -1723,7 +2131,7 @@ function onIncoming(ev){
   renderList();
 }
 function markRead(key,evs){
-  var c=S.convs[key];if(c&&c.unread){c.unread=0;send({type:'CONVERSATION_READ',conversation_id:key});}
+  var c=S.convs[key];if(c&&c.unread){c.unread=0;saveConvs();send({type:'CONVERSATION_READ',conversation_id:key,sender_id:key});}
   evs.forEach(function(m){
     if(m.sender_id!==S.uid&&m.sender_id!=='dnk_system')
       send({type:'READ_RECEIPT',message_id:m.message_id,sender_id:m.sender_id,reader_id:S.uid,conversation_id:key});
@@ -1733,10 +2141,10 @@ function markRead(key,evs){
 function setStatus(id,st){
   var rank={sending:0,sent:1,delivered:2,read:3};
   for(var k in S.msgs){S.msgs[k].forEach(function(m){
-    if(m.message_id===id&&(rank[st]||0)>(rank[m.status||'sent']||0)){m.status=st;var el=document.querySelector('[data-mid="'+id+'"] .tk');if(el)paintTick(el,st);}
+    if(m.message_id===id&&(rank[st]||0)>(rank[m.status||'sent']||0)){m.status=st;saveMsgs(k);var el=document.querySelector('[data-mid="'+id+'"] .tk');if(el)paintTick(el,st);}
   });}
 }
-function removeMsg(id){for(var k in S.msgs){S.msgs[k]=S.msgs[k].filter(function(m){return m.message_id!==id;});}if(S.cur)renderMsgs();}
+function removeMsg(id){for(var k in S.msgs){S.msgs[k]=S.msgs[k].filter(function(m){return m.message_id!==id;});saveMsgs(k);}if(S.cur)renderMsgs();}
 function presence(d){
   var c=S.convs[d.user_id];if(c){c.online=d.type==='USER_ONLINE';renderList();if(S.cur===d.user_id)$('chSub').textContent=c.online?'en ligne':'hors ligne';}
 }
@@ -1755,34 +2163,17 @@ function openConv(key){
   show($('bVoice'),!c.is_group);show($('bVideo'),!c.is_group);
   $('typing').textContent='';
   renderMsgs();
-  if(!S.loaded[key]){
-    req('HISTORY_REQUEST',{conversation_id:key,limit:50}).then(function(r){
-      S.loaded[key]=true;mergeHistory(key,r.messages||[]);if(S.cur===key){renderMsgs();markRead(key,S.msgs[key]||[]);}
-    }).catch(function(){toast('Historique indisponible');});
-  }else markRead(key,S.msgs[key]||[]);
+  markRead(key,S.msgs[key]||[]);
   renderList();$('txt').focus();
-}
-function mergeHistory(key,arr){
-  var list=S.msgs[key]=S.msgs[key]||[];
-  arr.forEach(function(m){if(!list.some(function(x){return x.message_id===m.message_id;}))list.push(m);});
-  list.sort(function(a,b){return (a.created_at||0)-(b.created_at||0);});
 }
 function renderMsgs(){
   var box=$('msgs');box.textContent='';
-  var list=(S.msgs[S.cur]||[]).slice().sort(function(a,b){return (a.created_at||0)-(b.created_at||0);});
-  if(list.length>=50){box.appendChild(h('button',{id:'more',text:'Charger les messages précédents',onclick:loadMore}));}
+  var all=(S.msgs[S.cur]||[]).slice().sort(function(a,b){return (a.created_at||0)-(b.created_at||0);});
+  var lim=S.lim[S.cur]||80,list=all.slice(-lim);
+  if(all.length>lim){box.appendChild(h('button',{id:'more',text:'Messages précédents',onclick:function(){S.lim[S.cur]=lim+80;var sh=box.scrollHeight;renderMsgs();box.scrollTop=box.scrollHeight-sh;}}));}
   var last='';
   list.forEach(function(m){var dy=fmtDay(m.created_at);if(dy!==last){box.appendChild(h('div',{class:'day',text:dy}));last=dy;}box.appendChild(msgEl(m));});
   box.scrollTop=box.scrollHeight;
-}
-function loadMore(){
-  var list=S.msgs[S.cur]||[];if(!list.length)return;
-  var oldest=Math.min.apply(null,list.map(function(m){return m.created_at||Date.now();}));
-  var key=S.cur;
-  req('HISTORY_REQUEST',{conversation_id:key,before:oldest,limit:50}).then(function(r){
-    if(!(r.messages||[]).length){toast('Début de la conversation');var b=$('more');if(b)b.remove();return;}
-    mergeHistory(key,r.messages);if(S.cur===key){var sh=$('msgs').scrollHeight;renderMsgs();$('msgs').scrollTop=$('msgs').scrollHeight-sh;}
-  });
 }
 function paintTick(el,st){
   el.textContent=st==='sending'?'🕓':(st==='sent'?'✓':'✓✓');
@@ -1794,17 +2185,17 @@ function msgEl(m){
   var c=S.convs[S.cur]||{};
   if(!mine&&!sys&&c.is_group)el.appendChild(h('div',{class:'who',text:m.sender_name||m.sender_id}));
   var t=(m.message_type||'TEXT').toUpperCase();
-  var src=m.file_base64?dataUrl(m):(m.file_ref&&S.files[m.file_ref]);
+  var src=mediaSrc(m);
   if(t==='PHOTO'){
     if(src)el.appendChild(h('img',{class:'pic',src:src,onclick:function(){$('vimg').src=src;show($('viewer'),true);}}));
-    else{el.appendChild(h('div',{class:'file',text:'🖼 Photo…'}));fetchFile(m,el);}
+    else{el.appendChild(h('div',{class:'file',text:'🖼 Photo…'}));ensureMedia(m);}
   }else if(t==='AUDIO'){
     if(src)el.appendChild(h('audio',{controls:'',src:src}));
-    else{el.appendChild(h('div',{class:'file',text:'🎤 Message vocal…'}));fetchFile(m,el);}
+    else{el.appendChild(h('div',{class:'file',text:'🎤 Message vocal…'}));ensureMedia(m);}
   }else if(t==='DOCUMENT'){
     var a=h('div',{class:'file'},[h('span',{text:'📄 '+(m.file_name||'Document')})]);
     if(src){a.appendChild(h('a',{href:src,download:m.file_name||'fichier',text:'Télécharger',style:'color:var(--blue);margin-left:auto'}));}
-    else if(m.file_ref){a.appendChild(h('button',{text:'Charger',style:'color:var(--blue);margin-left:auto',onclick:function(){fetchFile(m,el,true);}}));}
+    else if(m.file_ref||m.has_file){a.appendChild(h('button',{text:'Charger',style:'color:var(--blue);margin-left:auto',onclick:function(){ensureMedia(m);}}));}
     el.appendChild(a);
   }
   if(m.reply_to_content)el.appendChild(h('div',{class:'file',text:'↩ '+m.reply_to_content}));
@@ -1815,13 +2206,22 @@ function msgEl(m){
   return el;
 }
 function dataUrl(m){return 'data:'+(m.mime_type||'application/octet-stream')+';base64,'+m.file_base64;}
-function fetchFile(m,el,force){
-  if(!m.file_ref||m._fetching)return;m._fetching=true;
-  req('FILE_REQUEST',{file_ref:m.file_ref}).then(function(r){
-    if(!r.data_base64){m._fetching=false;return;}
-    S.files[m.file_ref]='data:'+(m.mime_type||'application/octet-stream')+';base64,'+r.data_base64;
-    if(S.cur)renderMsgs();
-  }).catch(function(){m._fetching=false;});
+function mediaSrc(m){return S.files[m.message_id]||(m.file_base64?dataUrl(m):(m.file_ref&&S.files[m.file_ref]))||null;}
+function ensureMedia(m){
+  if(m._fetching)return;m._fetching=true;
+  DB.get('f:'+m.message_id).then(function(v){
+    if(v){S.files[m.message_id]=v;m._fetching=false;if(S.cur)renderMsgs();return;}
+    if(m.file_ref){
+      req('FILE_REQUEST',{file_ref:m.file_ref}).then(function(r){
+        m._fetching=false;if(!r.data_base64)return;
+        var du='data:'+(m.mime_type||'application/octet-stream')+';base64,'+r.data_base64;
+        S.files[m.message_id]=du;DB.set('f:'+m.message_id,du);if(S.cur)renderMsgs();
+      }).catch(function(){m._fetching=false;});
+    }else if(m.has_file){
+      if(!send({type:'SYNC_MEDIA_REQUEST',message_id:m.message_id,conversation_id:m.conversation_id}))m._fetching=false;
+      setTimeout(function(){m._fetching=false;},30000);
+    }else m._fetching=false;
+  });
 }
 function appendMsg(m){
   var box=$('msgs');var near=box.scrollHeight-box.scrollTop-box.clientHeight<160||m.sender_id===S.uid;
@@ -1844,9 +2244,10 @@ function sendMessage(opts){
   if(opts.file){m.file_base64=opts.file.b64;m.file_name=opts.file.name;m.mime_type=opts.file.mime;m.file_size=opts.file.size;}
   if(opts.duration)m.audio_duration_ms=opts.duration;
   var local=Object.assign({},m,{created_at:now,status:'sending'});
-  var list=S.msgs[S.cur]=S.msgs[S.cur]||[];list.push(local);
-  touchConv(S.cur,local,false);
-  if(!send(m)){toast('Hors ligne — le message sera envoyé à la reconnexion');}
+  var key=S.cur,list=S.msgs[key]=S.msgs[key]||[];
+  if(!send(m)){toast('Hors ligne — message non envoyé');return;}
+  normMsg(local);list.push(local);
+  touchConv(key,local,false);saveMsgs(key);saveConvs();
   appendMsg(local);renderList();
 }
 function submitText(){
@@ -1901,7 +2302,7 @@ function newChatSheet(){
     req('LOOKUP_PHONE',{phone:inp.value}).then(function(r){
       if(!r.found){err.textContent="Ce numéro n'utilise pas encore DnK Messenger.";return;}
       if(r.user_id===S.uid){err.textContent="C'est votre propre numéro.";return;}
-      var c=S.convs[r.user_id]||{id:r.user_id,unread:0};c.name=r.name||r.phone||r.user_id;c.online=r.online;S.convs[r.user_id]=c;
+      var c=S.convs[r.user_id]||{id:r.user_id,unread:0};c.name=c.name||r.name||r.phone||r.user_id;c.online=r.online;S.convs[r.user_id]=c;S.msgs[r.user_id]=S.msgs[r.user_id]||[];saveConvs();
       closeModal();openConv(r.user_id);
     }).catch(function(e){err.textContent=e.message;});
   }});
@@ -1929,7 +2330,7 @@ function newGroupSheet(){
     var gid='group_'+uuid();
     var ids=[S.uid].concat(members.map(function(m){return m.id;}));
     S.convs[gid]={id:gid,is_group:true,name:name.value.trim(),members:ids.join(','),unread:0,last_ts:Date.now(),last_message:'Groupe créé'};
-    closeModal();openConv(gid);toast('Envoyez un premier message pour inviter les membres.');
+    saveConvs();closeModal();openConv(gid);toast('Envoyez un premier message pour inviter les membres.');
   }});
   openModal([h('h3',{text:'Nouveau groupe'}),name,inp,add,chips,create,err,h('button',{class:'btn sec',text:'Annuler',onclick:closeModal})]);
 }
@@ -1946,27 +2347,47 @@ function setTab(t){
   else renderProfile();
 }
 function loadStatuses(){
-  req('STATUSES_REQUEST').then(function(r){S.statuses=r.statuses||[];if(S.tab==='status')renderStatuses();});
+  var ids=Object.keys(S.convs).filter(function(k){return !S.convs[k].is_group;});
+  req('STATUSES_REQUEST',{author_ids:ids}).then(function(r){S.statuses=r.statuses||[];if(S.tab==='status')renderStatuses();});
+}
+function onNewStatus(d){
+  var st=Object.assign({},d);
+  if(st.file_base64){S.files['st:'+st.status_id]='data:'+(st.mime_type||'application/octet-stream')+';base64,'+st.file_base64;st.has_media=true;delete st.file_base64;}
+  S.statuses=S.statuses.filter(function(x){return x.status_id!==st.status_id;});S.statuses.push(st);
+  if(S.tab==='status')renderStatuses();
 }
 function renderStatuses(){
   var box=$('list');box.textContent='';
-  if(!S.statuses.length){box.appendChild(h('div',{class:'empty',text:'Aucun statut actif. Appuyez sur + pour publier.'}));return;}
-  S.statuses.slice().sort(function(a,b){return b.created_at-a.created_at;}).forEach(function(s){
+  var live=S.statuses.filter(function(s){return (s.expires_at||0)>Date.now();});
+  if(!live.length){box.appendChild(h('div',{class:'empty',text:'Aucun statut actif. Appuyez sur + pour publier.'}));return;}
+  var ico={IMAGE:'🖼 Photo',PHOTO:'🖼 Photo',VIDEO:'🎬 Vidéo',AUDIO:'🎤 Audio'};
+  live.sort(function(a,b){return b.created_at-a.created_at;}).forEach(function(s){
     var name=s.author_id===S.uid?'Mon statut':((S.convs[s.author_id]||{}).name||s.author_name||s.author_id);
     box.appendChild(h('div',{class:'row',onclick:function(){viewStatus(s,name);}},[
       avatarEl(name),h('div',{class:'rb'},[h('div',{class:'rt'},[h('b',{text:name}),h('span',{text:fmtList(s.created_at)})]),
-      h('div',{class:'rs'},[h('div',{text:s.content||'['+(s.status_type||'media')+']'})])])]));
+      h('div',{class:'rs'},[h('div',{text:(ico[s.status_type]||'')+(s.content?(' '+s.content):'')||'Statut'})])])]));
   });
 }
+function statusMedia(s){
+  var k='st:'+s.status_id;
+  if(S.files[k])return Promise.resolve(S.files[k]);
+  if(!s.file_ref)return Promise.resolve(null);
+  return req('FILE_REQUEST',{file_ref:s.file_ref}).then(function(r){
+    if(!r.data_base64)return null;
+    return (S.files[k]='data:'+(s.mime_type||'application/octet-stream')+';base64,'+r.data_base64);
+  }).catch(function(){return null;});
+}
 function viewStatus(s,name){
-  var body=[h('h3',{text:name})];
-  if(s.status_type==='TEXT'||!s.file_ref){
+  var body=[h('h3',{text:name})],t=String(s.status_type||'TEXT').toUpperCase();
+  if(t==='TEXT'||(!s.file_ref&&!s.has_media)){
     var d=h('div',{class:'stbg',text:s.content||''});d.style.background=s.background_color_hex||'#0F766E';body.push(d);
   }else{
     var holder=h('div',{class:'stbg',text:'Chargement…'});holder.style.background='#222';body.push(holder);
-    req('FILE_REQUEST',{file_ref:s.file_ref}).then(function(r){
+    statusMedia(s).then(function(src){
       holder.textContent='';holder.style.padding='0';
-      holder.appendChild(h('img',{src:'data:'+(s.mime_type||'image/jpeg')+';base64,'+r.data_base64,style:'max-width:100%;border-radius:16px'}));
+      if(!src){holder.textContent='Média indisponible';return;}
+      var el=t==='VIDEO'?h('video',{src:src,controls:'',autoplay:'',playsinline:''}):(t==='AUDIO'?h('audio',{src:src,controls:'',autoplay:'',style:'width:100%;margin:30px 0'}):h('img',{src:src,style:'max-width:100%;border-radius:16px'}));
+      holder.appendChild(el);
     });
     if(s.content)body.push(h('div',{text:s.content}));
   }
@@ -1974,21 +2395,74 @@ function viewStatus(s,name){
   openModal(body);
   if(s.author_id!==S.uid)send({type:'STATUS_VIEWED',status_id:s.status_id,author_id:s.author_id,viewer_id:S.uid,timestamp:Date.now()});
 }
-function newStatusSheet(){
-  var colors=['#0F766E','#1D4ED8','#7C3AED','#BE123C','#B45309','#334155'],col=colors[0];
-  var ta=h('textarea',{class:'field',rows:'4',placeholder:'Écrivez votre statut…'});
-  var prev=h('div',{class:'chips'});
-  colors.forEach(function(c){var b=h('span',{class:'chip',text:'   ',style:'background:'+c+';cursor:pointer',onclick:function(){col=c;}});prev.appendChild(b);});
-  var err=h('div',{class:'err'});
-  var post=h('button',{class:'btn',text:'Publier',onclick:function(){
-    if(!ta.value.trim()){err.textContent='Texte requis.';return;}
-    send({type:'POST_STATUS',status_id:uuid(),author_id:S.uid,author_name:S.me.name,status_type:'TEXT',content:ta.value.trim(),
-      background_color_hex:col,allow_download:false,created_at:Date.now(),expires_at:Date.now()+864e5});
-    closeModal();setTimeout(loadStatuses,600);toast('Statut publié');
-  }});
-  openModal([h('h3',{text:'Nouveau statut'}),ta,prev,post,err,h('button',{class:'btn sec',text:'Annuler',onclick:closeModal})]);
+function readB64(f){return new Promise(function(res,rej){var rd=new FileReader();rd.onload=function(){res(String(rd.result).split(',')[1]||'');};rd.onerror=rej;rd.readAsDataURL(f);});}
+function videoThumb(f){
+  return new Promise(function(res){
+    try{
+      var v=document.createElement('video');v.muted=true;v.preload='metadata';v.src=URL.createObjectURL(f);
+      v.onloadeddata=function(){v.currentTime=Math.min(0.3,(v.duration||1)/2);};
+      v.onseeked=function(){var c=document.createElement('canvas'),w=Math.min(360,v.videoWidth||360);c.width=w;c.height=Math.round(w*(v.videoHeight||270)/(v.videoWidth||360));
+        c.getContext('2d').drawImage(v,0,0,c.width,c.height);URL.revokeObjectURL(v.src);res(c.toDataURL('image/jpeg',0.7).split(',')[1]);};
+      v.onerror=function(){res('');};setTimeout(function(){res('');},6000);
+    }catch(e){res('');}
+  });
 }
-function loadCalls(){req('CALLS_REQUEST').then(function(r){S.calls=r.calls||[];if(S.tab==='calls')renderCalls();});}
+function newStatusSheet(){
+  var colors=['#0F766E','#1D4ED8','#7C3AED','#BE123C','#B45309','#334155'],col=colors[0],kind='TEXT',file=null,rec2=null;
+  var ta=h('textarea',{class:'field',rows:'3',placeholder:'Écrivez votre statut…'});
+  var colRow=h('div',{class:'chips'});
+  colors.forEach(function(c){colRow.appendChild(h('span',{class:'chip',text:'   ',style:'background:'+c+';cursor:pointer',onclick:function(){col=c;ta.style.borderColor=c;}}));});
+  var fin=h('input',{type:'file',class:'hide'});
+  var info=h('div',{class:'hint',text:''});
+  var err=h('div',{class:'err'});
+  var recBtn=h('button',{class:'btn sec hide',text:'🎤 Enregistrer un audio'});
+  var kinds={TEXT:'Texte',IMAGE:'Photo',VIDEO:'Vidéo',AUDIO:'Audio'},btns={};
+  var pick=h('button',{class:'btn sec hide',text:'Choisir un fichier',onclick:function(){fin.click();}});
+  function setKind(k){
+    kind=k;file=null;info.textContent='';err.textContent='';
+    for(var x in btns)btns[x].classList.toggle('on',x===k);
+    fin.accept=k==='IMAGE'?'image/*':(k==='VIDEO'?'video/*':'audio/*');
+    show(colRow,k==='TEXT');show(pick,k!=='TEXT'&&k!=='AUDIO'||k==='AUDIO');show(recBtn,k==='AUDIO');
+    ta.placeholder=k==='TEXT'?'Écrivez votre statut…':'Légende (facultatif)';ta.rows=k==='TEXT'?4:2;
+  }
+  var tabs=h('div',{class:'stp'});
+  Object.keys(kinds).forEach(function(k){btns[k]=h('button',{text:kinds[k],onclick:function(){setKind(k);}});tabs.appendChild(btns[k]);});
+  fin.onchange=function(){var f=fin.files[0];if(!f)return;
+    if(f.size>20*1024*1024){err.textContent='Fichier trop volumineux (20 Mo max).';return;}
+    file=f;info.textContent='✔ '+f.name+' ('+Math.round(f.size/1024)+' Ko)';};
+  recBtn.onclick=function(){
+    if(rec2){rec2.stop();return;}
+    if(!navigator.mediaDevices||!window.MediaRecorder){err.textContent='Enregistrement non pris en charge.';return;}
+    navigator.mediaDevices.getUserMedia({audio:true}).then(function(stream){
+      var chunks=[],mr=new MediaRecorder(stream);rec2=mr;recBtn.textContent='⏹ Arrêter l\'enregistrement';
+      mr.ondataavailable=function(e){if(e.data.size)chunks.push(e.data);};
+      mr.onstop=function(){stream.getTracks().forEach(function(t){t.stop();});rec2=null;recBtn.textContent='🎤 Réenregistrer';
+        var blob=new Blob(chunks,{type:mr.mimeType||'audio/webm'});file=new File([blob],'statut.webm',{type:blob.type});info.textContent='✔ Audio enregistré ('+Math.round(blob.size/1024)+' Ko)';};
+      mr.start();
+    }).catch(function(){err.textContent='Micro refusé.';});
+  };
+  var post=h('button',{class:'btn',text:'Publier',onclick:function(){
+    var now=Date.now(),sid=uuid();
+    var base={type:'POST_STATUS',status_id:sid,author_id:S.uid,author_name:S.me.name,background_color_hex:col,allow_download:false,created_at:now,expires_at:now+864e5};
+    if(kind==='TEXT'){
+      if(!ta.value.trim()){err.textContent='Texte requis.';return;}
+      base.status_type='TEXT';base.content=ta.value.trim();
+      send(base);onNewStatus(base);closeModal();toast('Statut publié');return;
+    }
+    if(!file){err.textContent='Choisissez ou enregistrez un fichier.';return;}
+    post.disabled=true;post.textContent='Envoi…';
+    Promise.all([readB64(file),kind==='VIDEO'?videoThumb(file):Promise.resolve('')]).then(function(r){
+      base.status_type=kind;base.content=ta.value.trim();base.file_base64=r[0];base.file_name=file.name;
+      base.mime_type=file.type||(kind==='AUDIO'?'audio/webm':'application/octet-stream');base.file_size=file.size;
+      if(r[1])base.thumbnail_base64=r[1];
+      if(!send(base)){err.textContent='Hors ligne.';post.disabled=false;post.textContent='Publier';return;}
+      onNewStatus(base);closeModal();toast('Statut publié');
+    }).catch(function(){err.textContent='Lecture du fichier impossible.';post.disabled=false;post.textContent='Publier';});
+  }});
+  openModal([h('h3',{text:'Nouveau statut'}),tabs,ta,colRow,pick,recBtn,fin,info,post,err,h('button',{class:'btn sec',text:'Annuler',onclick:function(){if(rec2)rec2.stop();closeModal();}})]);
+  setKind('TEXT');
+}
+function loadCalls(){renderCalls();}
 function renderCalls(){
   var box=$('list');box.textContent='';
   if(!S.calls.length){box.appendChild(h('div',{class:'empty',text:"Aucun appel pour l'instant."}));return;}
@@ -2010,7 +2484,8 @@ function renderProfile(){
     installBtn(),
     h('button',{class:'btn sec',text:'Activer les notifications',onclick:function(){if('Notification' in window)Notification.requestPermission().then(function(p){toast(p==='granted'?'Notifications activées':'Notifications refusées');});}}),
     h('button',{class:'btn sec',text:'Se déconnecter',onclick:function(){logout(false);}}),
-    h('div',{class:'hint',text:'Le profil (nom, photo) se modifie depuis l\'application sur votre téléphone.'})
+    h('button',{class:'btn sec',text:'Synchroniser maintenant',onclick:function(){requestSync(true);toast('Synchronisation demandée');}}),
+    h('div',{class:'hint',text:(S.phoneOnline===false?'Téléphone hors ligne. ':'Téléphone connecté. ')+'Le profil (nom, photo) se modifie depuis l\'application sur votre téléphone.'})
   ]));
 }
 
@@ -2181,16 +2656,19 @@ function enterApp(){
   $('meAv').textContent=initials(S.me.name||S.uid);
   setConn(true);refreshAll();setTab('chats');
 }
-function refreshAll(){loadConvs().then(function(){if(S.cur){S.loaded[S.cur]=false;openConv(S.cur);}});}
+function refreshAll(){renderList();if(S.cur)renderMsgs();}
 function logout(expired){
+  if(!expired&&S.token)send({type:'WEB_LOGOUT',web_token:S.token});
+  DB.wipe();
   store('dnk_uid',null);store('dnk_tok',null);store('dnk_me',null);
-  S.uid=null;S.token=null;S.authed=false;S.convs={};S.msgs={};S.loaded={};S.cur=null;
+  S.uid=null;S.token=null;S.authed=false;S.convs={};S.msgs={};S.loaded={};S.cur=null;S.calls=[];S.statuses=[];S.files={};S.lastSync=0;S.phoneOnline=null;
   if(C)endCall(false);
-  show($('app'),false);show($('login'),true);show($('l1'),true);show($('l2'),false);
+  show($('app'),false);show($('login'),true);
   $('bSend').disabled=false;$('bVerify').disabled=false;$('code').value='';
-  $('lsub').textContent='Version web — connectez-vous avec le numéro de votre téléphone.';
+  $('lsub').textContent='Version web — liez ce navigateur à votre compte DnK Messenger.';
+  loginTab(true);
   lerr(expired?'Session expirée : reconnectez-vous.':'');
-  try{S.ws&&S.ws.close();}catch(e){}
+  setTimeout(function(){try{S.ws&&S.ws.close();}catch(e){}},300);
 }
 
 /* =========================== événements UI =========================== */
@@ -2199,6 +2677,8 @@ $('phone').addEventListener('keydown',function(e){if(e.key==='Enter')doLoginRequ
 $('bVerify').onclick=doVerify;
 $('code').addEventListener('keydown',function(e){if(e.key==='Enter')doVerify();});
 $('bBack').onclick=function(){show($('l1'),true);show($('l2'),false);lerr('');$('bSend').disabled=false;};
+$('tQr').onclick=function(){loginTab(true);};
+$('tPh').onclick=function(){loginTab(false);};
 Array.prototype.forEach.call(document.querySelectorAll('.tab'),function(b){b.onclick=function(){setTab(b.getAttribute('data-t'));};});
 $('fab').onclick=function(){if(S.tab==='status')newStatusSheet();else newChatSheet();};
 $('bSendMsg').onclick=submitText;
@@ -2227,9 +2707,8 @@ document.addEventListener('visibilitychange',function(){if(!document.hidden&&S.c
   var u=store('dnk_uid'),t=store('dnk_tok');
   if(u&&t){
     S.uid=u;S.token=t;try{S.me=JSON.parse(store('dnk_me')||'{}');}catch(e){}
-    show($('login'),false);
-  }
-  connect();
+    show($('login'),false);isReady=false;loadLocal().then(connect);
+  }else connect();
   registerSW();
 })();
 })();
@@ -2243,16 +2722,17 @@ document.addEventListener('visibilitychange',function(){if(!document.hidden&&S.c
 # =============================================================================
 class Server(Hub):
 
+    def __init__(self, store: Store, gas: Optional[GasClient]):
+        super().__init__(store, gas)
+        self.all_conns: Set[Conn] = set()
+        self.gateways: Set[Conn] = set()
+        self.sms_queue: Dict[str, dict] = {}
+        self.sms_times: List[float] = []
+        self.sms_rr = 0
+
     # ---- utilitaires --------------------------------------------------------
     def members_of(self, data: dict) -> List[str]:
         return [m.strip() for m in (data.get("member_ids") or "").split(",") if m.strip()]
-
-    async def save_group(self, uid: str, gid: str, name: str, members: List[str]):
-        path = "users/%s/groupes/groupes.json" % safe_name(uid)
-        cur = (await self.store.read(path, dict)).get(gid, {})
-        if cur.get("name") == name and cur.get("members") == members:
-            return
-        await self.store.setkey(path, gid, {"id": gid, "name": name, "members": members, "updated_at": now_ms()})
 
     async def has_push(self, uid: str) -> bool:
         if not self.gas or uid not in self.fcm_tokens:
@@ -2266,12 +2746,20 @@ class Server(Hub):
             await conn.send({"type": "AUTH_FAILED", "reason": "user_id manquant"})
             return
         if data.get("client") == "web":
-            sess = self.web_sessions.get(data.get("web_token") or "")
-            if not sess or sess[0] != uid or sess[1] < time.time():
+            if not self.check_web_session(data.get("web_token") or "", uid):
                 await conn.send({"type": "AUTH_FAILED", "reason": "WEB_SESSION"})
                 return
             conn.kind = "web"
-        first = uid not in self.conns or not self.conns[uid]
+        if conn.kind != "web" and CONF.get("enforce_verified"):
+            proof = self.otp_proofs.get(str(data.get("otp_token") or ""))
+            proven = bool(proof and proof[0] == uid and proof[1] > time.time())
+            if not proven and not self.users.get(uid, {}).get("phone_verified"):
+                await conn.send({"type": "AUTH_FAILED", "reason": "OTP_REQUIRED"})
+                return
+            if proven and not self.users.get(uid, {}).get("phone_verified"):
+                self.users.setdefault(uid, {})["phone_verified"] = True
+                await self.store.setkey("index/users.json", uid, self.users[uid])
+        first = conn.kind != "web" and not self.has_apk(uid)
         self.register(conn, uid)
         if conn.kind != "web":
             await self.touch_user(uid, data)
@@ -2287,63 +2775,258 @@ class Server(Hub):
                 u = self.users.get(other, {})
                 await conn.send({"type": "USER_ONLINE", "user_id": other, "handle": u.get("handle", ""),
                                  "is_online": True, "last_seen": now_ms(), "timestamp": now_ms()})
-        await self.flush_pending(conn, uid)
-        await self.flush_call_queue(conn, uid)
+        if conn.kind != "web":
+            await self.deliver(uid, {"type": "DEVICE_STATUS", "phone_online": True}, kinds="web")
+            await self.flush_pending(conn, uid)
+            await self.flush_call_queue(conn, uid)
+        else:
+            await conn.send({"type": "DEVICE_STATUS", "phone_online": self.has_apk(uid)})
 
-    # ---- connexion web par code (OTP livré dans l'APK) -----------------------------------
-    async def web_login_request(self, conn: Conn, data: dict):
-        uid = self.known_account(uid_from_phone(data.get("phone", "")))
-        if not uid:
-            await conn.send({"type": "WEB_LOGIN_ERROR",
-                             "error": "Numéro inconnu. Ouvrez d'abord l'application DnK Messenger sur votre téléphone."})
+    # ======================================================================================
+    #  PASSERELLE SMS : une APK « SMS Gateway » (carte SIM) se connecte en WebSocket et envoie
+    #  les SMS demandés par le serveur (OTP). Protocole : voir SMS_GATEWAY_PROTOCOL.md
+    # ======================================================================================
+    @staticmethod
+    def mask_phone(p: str) -> str:
+        return (p[:6] + "***" + p[-3:]) if len(p) > 9 else "***"
+
+    def gateway_alive(self) -> List[Conn]:
+        return [g for g in self.gateways if g.alive]
+
+    async def on_gateway_auth(self, conn: Conn, data: dict):
+        tok = CONF.get("sms_token") or ""
+        given = str(data.get("token") or "")
+        if not tok or not secrets.compare_digest(given.encode(), tok.encode()):
+            log.warning("Passerelle SMS refusée (jeton invalide) depuis %s", conn.ip)
+            await conn.send({"type": "SMS_GATEWAY_ERROR", "error": "TOKEN_INVALID"})
+            await conn.close(4001)
             return
-        hist = [t for t in self.otp_requests.get(uid, []) if time.time() - t < 600]
-        if len(hist) >= 3:
-            await conn.send({"type": "WEB_LOGIN_ERROR", "error": "Trop de demandes. Réessayez dans quelques minutes."})
+        conn.role = "sms_gateway"
+        conn.device_id = str(data.get("device_id") or conn.id)[:64]
+        self.gateways.add(conn)
+        log.info("Passerelle SMS connectée : %s (%d active(s))", conn.device_id, len(self.gateway_alive()))
+        await conn.send({"type": "SMS_GATEWAY_READY", "server_time": now_ms(),
+                         "pending": sum(1 for e in self.sms_queue.values() if e["status"] == "QUEUED"),
+                         "ping_interval_s": 25})
+        await self.flush_sms_queue()
+
+    async def send_sms(self, to: str, message: str, purpose: str, on_fail=None) -> Tuple[bool, str]:
+        """Met un SMS en file et le transmet à une passerelle. Retourne (ok, erreur)."""
+        if not CONF.get("sms_token"):
+            return False, "SMS non configuré sur le serveur"
+        to = format_congo(to)
+        if not re.match(r"^\+[0-9]{8,15}$", to):
+            return False, "Numéro invalide"
+        if not self.gateway_alive():
+            return False, "Passerelle SMS hors ligne"
+        hour = [t for t in self.sms_times if time.time() - t < 3600]
+        self.sms_times = hour
+        if len(hour) >= int(CONF.get("sms_max_per_hour", 100)):
+            log.error("Plafond horaire de SMS atteint (%d)", len(hour))
+            return False, "Limite d'envoi de SMS atteinte, réessayez plus tard"
+        self.sms_times.append(time.time())
+        entry = {"sms_id": uuid.uuid4().hex, "to": to, "message": message, "purpose": purpose,
+                 "created_at": now_ms(), "expires_at": now_ms() + 120_000, "status": "QUEUED",
+                 "gateway": None, "on_fail": on_fail}
+        self.sms_queue[entry["sms_id"]] = entry
+        await self.dispatch_sms(entry)
+        return True, ""
+
+    async def dispatch_sms(self, entry: dict) -> bool:
+        gws = self.gateway_alive()
+        if not gws:
+            return False
+        gw = gws[self.sms_rr % len(gws)]
+        self.sms_rr += 1
+        ok = await gw.send({"type": "SEND_SMS", "sms_id": entry["sms_id"], "to": entry["to"],
+                            "message": entry["message"], "purpose": entry["purpose"],
+                            "created_at": entry["created_at"], "expires_at": entry["expires_at"]})
+        if ok:
+            entry["status"] = "DISPATCHED"
+            entry["gateway"] = gw.id
+            log.info("SMS %s (%s) transmis à la passerelle %s", entry["sms_id"][:8], entry["purpose"], gw.device_id)
+        return ok
+
+    async def flush_sms_queue(self):
+        for e in list(self.sms_queue.values()):
+            if e["status"] == "QUEUED" and e["expires_at"] > now_ms():
+                await self.dispatch_sms(e)
+
+    async def sms_failed(self, entry: dict, reason: str):
+        entry["status"] = "FAILED"
+        cb = entry.get("on_fail")
+        entry["on_fail"] = None
+        if cb:
+            try:
+                await cb(reason)
+            except Exception:
+                pass
+
+    async def on_sms_status(self, conn: Conn, data: dict):
+        e = self.sms_queue.get(str(data.get("sms_id") or ""))
+        if not e:
             return
-        hist.append(time.time())
-        self.otp_requests[uid] = hist
+        st = str(data.get("status") or "").upper()
+        if st in ("ACCEPTED", "SENT", "DELIVERED"):
+            if e["status"] != "DELIVERED":
+                e["status"] = st
+            e["on_fail"] = None if st in ("SENT", "DELIVERED") else e["on_fail"]
+            log.info("SMS %s : %s", e["sms_id"][:8], st)
+        elif st == "FAILED":
+            log.warning("SMS %s : ÉCHEC (%s) vers %s", e["sms_id"][:8], data.get("error"), self.mask_phone(e["to"]))
+            await self.sms_failed(e, "Échec de l'envoi du SMS")
+        e["status_at"] = now_ms()
+
+    async def sms_housekeeping(self):
+        now = now_ms()
+        for sid, e in list(self.sms_queue.items()):
+            if e["status"] in ("QUEUED", "DISPATCHED") and e["expires_at"] < now:
+                await self.sms_failed(e, "Le SMS n'a pas pu être envoyé à temps")
+            if e["created_at"] < now - 600_000:
+                self.sms_queue.pop(sid, None)
+
+    # ======================================================================================
+    #  OTP (connexion web, inscription/restauration APK) — canaux : app, sms
+    # ======================================================================================
+    def otp_text(self, code: str) -> str:
+        tpl = CONF.get("sms_template") or "DnK Messenger : votre code de verification est {code}. Valable {minutes} min. Ne le partagez avec personne."
+        return tpl.replace("{code}", code).replace("{minutes}", "5")
+
+    async def issue_otp(self, conn: Conn, phone: str, purpose: str, need_account: bool,
+                        on_fail) -> Tuple[bool, str]:
+        """Génère un code, l'envoie selon la politique (otp_channel). Retourne (ok, canal|erreur)."""
+        phone_f = format_congo(phone)
+        uid = uid_from_phone(phone)
+        if len(phone_digits(phone_f)) < 8:
+            return False, "Numéro invalide"
+        known = self.known_account(uid)
+        if need_account and not known:
+            return False, "Numéro inconnu. Ouvrez d'abord l'application DnK Messenger sur votre téléphone."
+        day = [t for t in self.otp_requests.get(uid, []) if time.time() - t < 86400]
+        if len(day) >= CONF["otp_per_day"]:
+            self.otp_requests[uid] = day
+            return False, "Limite de %d codes par jour atteinte pour ce numéro. Réessayez demain." % CONF["otp_per_day"]
+        day.append(time.time())
+        self.otp_requests[uid] = day
+
         code = "%06d" % secrets.randbelow(1000000)
-        self.web_otp[uid] = {"hash": hashlib.sha256(code.encode()).hexdigest(), "exp": time.time() + 300, "tries": 0}
-        ev = {"type": "ADMIN_SYSTEM_MESSAGE", "message_id": "sys_" + uuid.uuid4().hex, "conversation_id": SYSTEM_ID,
-              "sender_id": SYSTEM_ID, "sender_name": "DnK Messenger", "receiver_id": uid, "message_type": "TEXT",
-              "content": "Code de connexion web : %s (valable 5 minutes). Ne le communiquez à personne." % code,
-              "created_at": now_ms(), "timestamp": now_ms()}
-        sent = await self.deliver(uid, ev)
-        if not sent and await self.has_push(uid):
-            asyncio.create_task(self.push_fcm(uid, ev))
-            sent = True
-        if not sent:
-            await conn.send({"type": "WEB_LOGIN_ERROR",
-                             "error": "Votre téléphone est hors ligne : ouvrez l'application puis réessayez."})
+        policy = str(CONF.get("otp_channel") or "auto").lower()
+        app_online = bool(known and known in self.conns and any(c.kind != "web" for c in self.conns[known]))
+        channels: List[str]
+        if purpose != "WEB_LOGIN" or not known:
+            channels = ["sms"]                      # pas d'APK à joindre : SMS uniquement
+        elif policy == "app":
+            channels = ["app"]
+        elif policy == "sms":
+            channels = ["sms"]
+        elif policy == "both":
+            channels = ["app", "sms"]
+        else:                                       # auto : app si en ligne (gratuit), sinon SMS, sinon push
+            channels = ["app"] if app_online else (["sms", "app"] if self.gateway_alive() else ["app"])
+
+        used: List[str] = []
+        last_err = "Aucun canal disponible"
+        for ch in channels:
+            if ch == "app" and known:
+                ev = {"type": "ADMIN_SYSTEM_MESSAGE", "message_id": "sys_" + uuid.uuid4().hex,
+                      "conversation_id": SYSTEM_ID, "sender_id": SYSTEM_ID, "sender_name": "DnK Messenger",
+                      "receiver_id": known, "message_type": "TEXT",
+                      "content": "Code de connexion web : %s (valable 5 minutes). Ne le communiquez à personne." % code,
+                      "created_at": now_ms(), "timestamp": now_ms()}
+                if await self.deliver(known, ev):
+                    used.append("app")
+                elif await self.has_push(known):
+                    asyncio.create_task(self.push_fcm(known, ev))
+                    used.append("app")
+                else:
+                    last_err = "Votre téléphone est hors ligne : ouvrez l'application puis réessayez."
+            elif ch == "sms":
+                async def sms_fail(reason: str):
+                    if "app" not in used:  # le code est parti par l'app : pas d'erreur à afficher
+                        await on_fail(reason)
+                ok, err = await self.send_sms(phone_f, self.otp_text(code), "OTP_" + purpose, on_fail=sms_fail)
+                if ok:
+                    used.append("sms")
+                else:
+                    last_err = err
+        if not used:
+            return False, last_err
+        self.otps["%s:%s" % (purpose, uid)] = {"hash": hashlib.sha256(code.encode()).hexdigest(),
+                                               "exp": time.time() + 300, "tries": 0}
+        log.info("Code %s envoyé à %s par %s", purpose, self.mask_phone(phone_f), "+".join(used))
+        return True, "+".join(used)
+
+    def check_otp(self, purpose: str, phone: str, code: str) -> Tuple[bool, str]:
+        uid = uid_from_phone(phone)
+        k = "%s:%s" % (purpose, uid)
+        o = self.otps.get(k)
+        if not o or o["exp"] < time.time():
+            return False, "Code expiré. Demandez-en un nouveau."
+        o["tries"] += 1
+        if o["tries"] > 10:
+            self.otps.pop(k, None)
+            return False, "Trop d'essais. Demandez un nouveau code."
+        given = hashlib.sha256(str(code or "").strip().encode()).hexdigest()
+        if not secrets.compare_digest(given, o["hash"]):
+            return False, "Code incorrect."
+        self.otps.pop(k, None)
+        return True, ""
+
+    # ---- connexion web par code ------------------------------------------------------------
+    async def web_login_request(self, conn: Conn, data: dict):
+        async def failed(reason: str):
+            await conn.send({"type": "WEB_LOGIN_ERROR", "error": reason})
+        ok, res = await self.issue_otp(conn, data.get("phone", ""), "WEB_LOGIN", True, failed)
+        if not ok:
+            await failed(res)
             return
-        log.info("Code web envoyé à %s", uid)
-        await conn.send({"type": "WEB_LOGIN_CODE_SENT"})
+        await conn.send({"type": "WEB_LOGIN_CODE_SENT", "channel": res})
 
     async def web_login_verify(self, conn: Conn, data: dict):
+        ok, err = self.check_otp("WEB_LOGIN", data.get("phone", ""), data.get("code", ""))
         uid = self.known_account(uid_from_phone(data.get("phone", "")))
-        o = self.web_otp.get(uid or "")
-        if not uid or not o or o["exp"] < time.time():
-            await conn.send({"type": "WEB_LOGIN_ERROR", "error": "Code expiré. Demandez-en un nouveau."})
+        if not ok or not uid:
+            await conn.send({"type": "WEB_LOGIN_ERROR", "error": err or "Compte introuvable."})
             return
-        o["tries"] += 1
-        if o["tries"] > 5:
-            self.web_otp.pop(uid, None)
-            await conn.send({"type": "WEB_LOGIN_ERROR", "error": "Trop d'essais. Demandez un nouveau code."})
-            return
-        given = hashlib.sha256(str(data.get("code", "")).strip().encode()).hexdigest()
-        if not secrets.compare_digest(given, o["hash"]):
-            await conn.send({"type": "WEB_LOGIN_ERROR", "error": "Code incorrect."})
-            return
-        self.web_otp.pop(uid, None)
-        token = secrets.token_urlsafe(24)
-        self.web_sessions[token] = (uid, time.time() + 12 * 3600)
-        for t in [t for t, (_, e) in self.web_sessions.items() if e < time.time()]:
-            self.web_sessions.pop(t, None)
+        token = await self.create_web_session(uid)
         u = self.users.get(uid, {})
         await conn.send({"type": "WEB_LOGIN_OK", "user_id": uid, "token": token,
                          "profile": {"name": u.get("name") or ("%s %s" % (u.get("prenom", ""), u.get("nom", ""))).strip(),
                                      "phone": u.get("phone", ""), "handle": u.get("handle", "")}})
+
+    # ---- OTP générique pour l'APK (inscription / restauration / reconnexion) -----------------
+    async def on_otp_request(self, conn: Conn, data: dict):
+        rid = data.get("request_id")
+        purpose = str(data.get("purpose") or "REGISTER").upper()
+        if purpose not in ("REGISTER", "RESTORE", "LOGIN"):
+            purpose = "REGISTER"
+
+        async def failed(reason: str):
+            await conn.send({"type": "OTP_ERROR", "request_id": rid, "error": reason, "code": "SMS_FAILED"})
+        ok, res = await self.issue_otp(conn, data.get("phone", ""), "APK_" + purpose, False, failed)
+        if not ok:
+            await conn.send({"type": "OTP_ERROR", "request_id": rid, "error": res, "code": "SEND_FAILED"})
+            return
+        await conn.send({"type": "OTP_SENT", "request_id": rid, "phone": format_congo(data.get("phone", "")),
+                         "channel": res, "expires_in": 300})
+
+    async def on_otp_verify(self, conn: Conn, data: dict):
+        rid = data.get("request_id")
+        purpose = str(data.get("purpose") or "REGISTER").upper()
+        if purpose not in ("REGISTER", "RESTORE", "LOGIN"):
+            purpose = "REGISTER"
+        ok, err = self.check_otp("APK_" + purpose, data.get("phone", ""), data.get("code", ""))
+        if not ok:
+            await conn.send({"type": "OTP_ERROR", "request_id": rid, "error": err, "code": "VERIFY_FAILED"})
+            return
+        uid = uid_from_phone(data.get("phone", ""))
+        proof = secrets.token_urlsafe(24)
+        self.otp_proofs[proof] = (uid, time.time() + 600)
+        for t in [t for t, (_, e) in self.otp_proofs.items() if e < time.time()]:
+            self.otp_proofs.pop(t, None)
+        await conn.send({"type": "OTP_VERIFIED", "request_id": rid, "phone": format_congo(data.get("phone", "")),
+                         "user_id": uid, "otp_token": proof, "account_exists": bool(self.known_account(uid)),
+                         "valid_for_s": 600})
 
     # ---- messages -------------------------------------------------------------------
     async def on_send_message(self, conn: Conn, data: dict, group: bool):
@@ -2360,25 +3043,33 @@ class Server(Hub):
             ev["is_group"] = True
             ev["conversation_id"] = data.get("conversation_id") or gid
             targets = [self.resolve(m) for m in members if self.resolve(m) != me]
-            participants = [me] + targets
-            if gid:
-                for p in participants:
-                    await self.save_group(p, gid, data.get("group_name") or "", members)
         else:
             rid = self.resolve(data.get("receiver_id") or "")
             if not rid:
                 return
             ev["receiver_id"] = rid
             targets = [rid]
-            participants = [me, rid]
-        stored = await self.persist_message(ev, participants)
+        # Temps réel d'abord. Drive ne sert que de transit : on ne stocke que pour un APK hors ligne.
+        stored: Optional[dict] = None
         queued = False
         for t in targets:
             ev_t = dict(ev)
-            if not await self.deliver(t, ev_t):
+            await self.deliver(t, ev_t, kinds="web")
+            if not await self.deliver(t, ev_t, kinds="apk"):
                 queued = True
+                if stored is None:
+                    stored = await self.stash_message(ev)
                 await self.queue_pending(t, stored)
                 asyncio.create_task(self.push_fcm(t, ev_t))
+        # Synchronisation : mes autres appareils voient le message envoyé
+        echo = dict(ev)
+        echo["type"] = "SYNC_OUTGOING"
+        echo["origin"] = conn.kind
+        await self.deliver(me, echo, exclude=conn)
+        if conn.kind == "web" and not self.has_apk(me):
+            if stored is None:
+                stored = await self.stash_message(ev)
+            await self.queue_pending(me, stored, sync_out=True)
         await conn.send({"type": "MESSAGE_SENT", "message_id": mid, "status": "SENT", "queued": queued})
 
     async def on_delete_message(self, conn: Conn, data: dict):
@@ -2387,12 +3078,10 @@ class Server(Hub):
         ev = {"type": "MESSAGE_DELETED", "message_id": mid, "conversation_id": data.get("conversation_id")}
         targets = [self.resolve(data["receiver_id"])] if data.get("receiver_id") else self.members_of(data)
         targets = [t for t in targets if t and t != me]
-        for p in [me] + targets:
-            await self.store.append("users/%s/messages/%s.json" % (safe_name(p), day_of(now_ms())),
-                                    {"event_id": "del_%s_%s" % (mid, safe_name(p)), "type": "MESSAGE_DELETED",
-                                     "target_id": mid, "timestamp": now_ms()}, key="event_id")
         for t in targets:
             await self.deliver(t, ev)
+            await self.drop_pending(t, {mid})     # pas encore livré : il disparaît de la file
+        await self.deliver(me, dict(ev, origin=conn.kind), exclude=conn)
 
     async def on_status(self, conn: Conn, data: dict, t: str):
         me = conn.uid
@@ -2405,13 +3094,14 @@ class Server(Hub):
                 "status_type": data.get("status_type", "TEXT"), "content": data.get("content", ""),
                 "file_base64": data.get("file_base64"), "thumbnail_base64": data.get("thumbnail_base64"),
                 "file_name": data.get("file_name"), "mime_type": data.get("mime_type"),
-                "file_size": data.get("file_size"),
+                "file_size": data.get("file_size"), "duration_ms": data.get("duration_ms"),
                 "background_color_hex": data.get("background_color_hex", "#0F766E"),
                 "allow_download": data.get("allow_download", False),
                 "created_at": created, "expires_at": data.get("expires_at", created + 86400000)}
             stored = {k: v for k, v in ev.items() if k not in HEAVY_KEYS}
             if ev.get("file_base64"):
-                ref = "users/%s/statuts/%s_%s" % (safe_name(me), safe_name(sid), safe_name(ev.get("file_name") or "media"))
+                ref = "users/%s/statuts/%d_%s_%s" % (safe_name(me), int(now_ms()), safe_name(sid)[:40],
+                                                    safe_name(ev.get("file_name") or "media"))
                 try:
                     self.store.put_blob(ref, base64.b64decode(ev["file_base64"]))
                     stored["file_ref"] = ref
@@ -2419,12 +3109,15 @@ class Server(Hub):
                     pass
             await self.store.append("users/%s/statuts/statuts.json" % safe_name(me), stored, key="status_id", max_len=200)
             await self.broadcast(ev, exclude=me)
+            await self.deliver(me, dict(ev, origin=conn.kind), exclude=conn)
         else:  # DELETE_STATUS / STATUS_DELETED
             sid = data.get("status_id")
             path = "users/%s/statuts/statuts.json" % safe_name(me)
             cur = await self.store.read(path, list)
             await self.store.set(path, [s for s in cur if s.get("status_id") != sid])
-            await self.broadcast({"type": "DELETE_STATUS", "status_id": sid, "author_id": me}, exclude=me)
+            ev = {"type": "DELETE_STATUS", "status_id": sid, "author_id": me}
+            await self.broadcast(ev, exclude=me)
+            await self.deliver(me, ev, exclude=conn)
 
     async def on_call(self, conn: Conn, data: dict, t: str):
         me = conn.uid
@@ -2436,18 +3129,25 @@ class Server(Hub):
             targets = [self.resolve(m) for m in self.members_of(data) if self.resolve(m) != me] if group \
                 else [self.resolve(data.get("receiver_id") or "")]
             targets = [x for x in targets if x and x != me]
-            await self.log_call(cid, data, "ringing")
+            await self.log_call(cid, data, "ringing", origin=conn.kind)
+            self.call_handlers[(cid, me)] = conn.id
+            if len(self.call_handlers) > 4000:
+                for k in list(self.call_handlers)[:1000]:
+                    self.call_handlers.pop(k, None)
             any_wait = False
             for tgt in targets:
                 d = dict(data)
                 d["receiver_id"] = tgt if not group else data.get("receiver_id")
-                if await self.deliver(tgt, d):
+                got_web = await self.deliver(tgt, d, kinds="web")
+                if await self.deliver(tgt, d, kinds="apk"):
                     any_wait = True
                     continue
                 self.queue_call_packet(tgt, d)
                 if await self.has_push(tgt):
                     any_wait = True
                     asyncio.create_task(self.push_fcm(tgt, d))
+                elif got_web:
+                    any_wait = True
                 else:
                     self.call_queue.pop(tgt, None)
             if not any_wait:
@@ -2472,38 +3172,28 @@ class Server(Hub):
                   "CALL_CANCEL": "cancelled", "CALL_END": "ended", "CALL_MISSED": "missed"}.get(t)
         if status:
             await self.log_call(cid, data, status)
+        if t == "CALL_ACCEPT":
+            self.call_handlers[(cid, me)] = conn.id
+        if t in ("CALL_ACCEPT", "CALL_REJECT"):   # les autres appareils du destinataire cessent de sonner
+            await self.deliver(me, {"type": "CALL_ANSWERED_ELSEWHERE", "call_id": cid, "action": t,
+                                    "by": conn.kind, "timestamp": now}, exclude=conn)
         for tgt in targets:
             tgt = self.resolve(tgt)
             if t in ("CALL_END", "CALL_CANCEL", "CALL_REJECT"):
                 self.call_queue.pop(tgt, None)
-            await self.deliver(tgt, data)
+            if t in ("CALL_ACCEPT", "CALL_REJECT", "CALL_BUSY"):
+                await self.deliver_call(tgt, data, cid)
+            else:
+                await self.deliver(tgt, data)
+        if t in ("CALL_END", "CALL_CANCEL", "CALL_REJECT", "CALL_MISSED") and cid:
+            for k in [k for k in self.call_handlers if k[0] == cid]:
+                self.call_handlers.pop(k, None)
 
     # ---- requêtes spécifiques au client web ---------------------------------------------------
     async def on_web_query(self, conn: Conn, data: dict, t: str):
         me = conn.uid
         rid = data.get("request_id")
-        if t == "CONVERSATIONS_REQUEST":
-            convs = await self.store.read("users/%s/index/conversations.json" % safe_name(me), dict)
-            items = sorted(convs.values(), key=lambda c: c.get("last_ts") or 0, reverse=True)
-            for c in items:
-                if not c.get("is_group"):
-                    u = self.users.get(c["id"], {})
-                    c["name"] = u.get("name") or ("%s %s" % (u.get("prenom", ""), u.get("nom", ""))).strip() \
-                        or c.get("name") or u.get("phone") or c["id"]
-                    c["online"] = c["id"] in self.conns
-            await conn.send({"type": "CONVERSATIONS_RESPONSE", "request_id": rid, "conversations": items})
-        elif t == "HISTORY_REQUEST":
-            evs = await self.collect_events(me, conv=data.get("conversation_id"),
-                                            before=int(data.get("before") or 0), limit=min(int(data.get("limit") or 50), 200))
-            msgs = []
-            for e in evs:
-                try:
-                    msgs.append(json.loads(e["raw_json"]))
-                except Exception:
-                    pass
-            await conn.send({"type": "HISTORY_RESPONSE", "request_id": rid,
-                             "conversation_id": data.get("conversation_id"), "messages": msgs})
-        elif t == "FILE_REQUEST":
+        if t == "FILE_REQUEST":
             ref = str(data.get("file_ref") or "")
             if not re.match(r"^users/[^/]+/(fichiers|statuts)/[^/]+$", ref) or ".." in ref:
                 return
@@ -2511,17 +3201,15 @@ class Server(Hub):
             await conn.send({"type": "FILE_RESPONSE", "request_id": rid, "file_ref": ref,
                              "data_base64": base64.b64encode(b).decode() if b else ""})
         elif t == "STATUSES_REQUEST":
-            convs = await self.store.read("users/%s/index/conversations.json" % safe_name(me), dict)
+            authors = [me] + [self.resolve(a) for a in (data.get("author_ids") or [])[:100]]
             out = []
-            for pid in [k for k, c in convs.items() if not c.get("is_group")] + [me]:
+            for pid in dict.fromkeys(authors):
+                if pid not in self.users:
+                    continue
                 for s in await self.store.read("users/%s/statuts/statuts.json" % safe_name(pid), list):
                     if (s.get("expires_at") or 0) > now_ms():
                         out.append(s)
             await conn.send({"type": "STATUSES_RESPONSE", "request_id": rid, "statuses": out})
-        elif t == "CALLS_REQUEST":
-            j = await self.store.read("users/%s/appels/journal.json" % safe_name(me), dict)
-            items = sorted(j.values(), key=lambda r: r.get("started_at") or 0, reverse=True)[:100]
-            await conn.send({"type": "CALLS_RESPONSE", "request_id": rid, "calls": items})
         elif t == "LOOKUP_PHONE":
             uid = self.known_account(uid_from_phone(data.get("phone", "")))
             if not uid:
@@ -2530,13 +3218,77 @@ class Server(Hub):
                 u = self.users[uid]
                 await conn.send({"type": "LOOKUP_RESPONSE", "request_id": rid, "found": True, "user_id": uid,
                                  "name": u.get("name") or ("%s %s" % (u.get("prenom", ""), u.get("nom", ""))).strip(),
-                                 "phone": u.get("phone", ""), "handle": u.get("handle", ""), "online": uid in self.conns})
-        elif t == "CONVERSATION_READ":
-            path = "users/%s/index/conversations.json" % safe_name(me)
-            c = (await self.store.read(path, dict)).get(data.get("conversation_id"))
-            if c and c.get("unread"):
-                c = dict(c, unread=0)
-                await self.store.setkey(path, c["id"], c)
+                                 "phone": u.get("phone", ""), "handle": u.get("handle", ""),
+                                 "online": self.has_apk(uid)})
+        elif t == "CONTACTS_REQUEST":
+            out = {}
+            for pid in [self.resolve(x) for x in (data.get("ids") or [])[:300]]:
+                u = self.users.get(pid)
+                if u:
+                    out[pid] = {"name": u.get("name") or ("%s %s" % (u.get("prenom", ""), u.get("nom", ""))).strip(),
+                                "phone": u.get("phone", ""), "handle": u.get("handle", ""), "online": self.has_apk(pid)}
+            await conn.send({"type": "CONTACTS_RESPONSE", "request_id": rid, "contacts": out})
+
+    # ---- synchronisation web <-> APK -------------------------------------------------------------
+    async def on_sync(self, conn: Conn, data: dict, t: str):
+        me = conn.uid
+        if conn.kind == "web" and t in ("SYNC_REQUEST", "SYNC_MEDIA_REQUEST"):
+            apks = [c for c in self.conns.get(me, ()) if c.kind != "web" and c.alive]
+            if not apks:
+                await conn.send({"type": "SYNC_UNAVAILABLE", "request_id": data.get("request_id"),
+                                 "message_id": data.get("message_id"),
+                                 "reason": "Téléphone hors ligne"})
+                return
+            d = dict(data)
+            d["web_conn"] = conn.id
+            await apks[0].send(d)
+        elif conn.kind != "web" and t in ("SYNC_SNAPSHOT", "SYNC_MEDIA", "SYNC_MEDIA_ERROR"):
+            wid = data.get("web_conn")
+            for c in list(self.conns.get(me, ())):
+                if c.kind == "web" and c.id == wid:
+                    await c.send(data)
+
+    async def echo_read(self, conn: Conn, data: dict):
+        me = conn.uid
+        cid = data.get("conversation_id") or ""
+        peer = data.get("sender_id") or ""
+        if not (cid or peer):
+            return
+        await self.deliver(me, {"type": "CONVERSATION_READ_SYNC", "conversation_id": cid, "peer_id": peer,
+                                "message_id": data.get("message_id"), "origin": conn.kind,
+                                "timestamp": now_ms()}, exclude=conn)
+
+    # ---- liaison du navigateur par QR code -------------------------------------------------------------
+    async def on_qr_start(self, conn: Conn, data: dict):
+        now = time.time()
+        for k in [k for k, v in self.qr.items() if v["exp"] < now or not v["conn"].alive or v["conn"] is conn]:
+            self.qr.pop(k, None)
+        if len(self.qr) > 500:
+            await conn.send({"type": "QR_LOGIN_ERROR", "error": "Serveur occupé, réessayez."})
+            return
+        qid, nonce = secrets.token_urlsafe(9), secrets.token_urlsafe(18)
+        self.qr[qid] = {"nonce": nonce, "conn": conn, "exp": now + 120}
+        await conn.send({"type": "QR_LOGIN_CODE", "qr_id": qid, "payload": "DNKLINK|%s|%s" % (qid, nonce),
+                         "expires_in": 120})
+
+    async def on_qr_confirm(self, conn: Conn, data: dict):
+        """Reçu de l'APK déjà authentifiée qui a scanné le QR : le navigateur reçoit une session."""
+        me = conn.uid
+        qid = str(data.get("qr_id") or "")
+        rec = self.qr.get(qid)
+        ok = bool(rec and rec["exp"] > time.time() and rec["conn"].alive and conn.kind != "web"
+                  and secrets.compare_digest(rec["nonce"], str(data.get("nonce") or "")))
+        if not ok:
+            await conn.send({"type": "QR_LINK_RESULT", "ok": False, "error": "Code QR expiré ou invalide."})
+            return
+        self.qr.pop(qid, None)
+        token = await self.create_web_session(me)
+        u = self.users.get(me, {})
+        await rec["conn"].send({"type": "WEB_LOGIN_OK", "user_id": me, "token": token,
+                                "profile": {"name": u.get("name") or ("%s %s" % (u.get("prenom", ""), u.get("nom", ""))).strip(),
+                                            "phone": u.get("phone", ""), "handle": u.get("handle", "")}})
+        await conn.send({"type": "QR_LINK_RESULT", "ok": True, "device": "web"})
+        log.info("Navigateur lié par QR : %s", me)
 
     # ---- aiguillage principal ------------------------------------------------------------------
     async def dispatch(self, conn: Conn, data: dict):
@@ -2552,12 +3304,32 @@ class Server(Hub):
             req = (data.get("user_id") or me or "").strip()
             log.info("Restauration demandée pour %s", req)
             await conn.send(await self.restore_response(req))
+        elif t == "SMS_GATEWAY_AUTH":
+            await self.on_gateway_auth(conn, data)
+        elif t in ("SMS_STATUS", "SMS_ACK"):
+            if conn.role == "sms_gateway":
+                await self.on_sms_status(conn, data)
+        elif t == "OTP_REQUEST":
+            await self.on_otp_request(conn, data)
+        elif t == "OTP_VERIFY":
+            await self.on_otp_verify(conn, data)
+        elif conn.role == "sms_gateway":
+            pass  # une passerelle n'est pas un utilisateur
+        elif t == "QR_LOGIN_START":
+            await self.on_qr_start(conn, data)
         elif t == "WEB_LOGIN_REQUEST":
             await self.web_login_request(conn, data)
         elif t == "WEB_LOGIN_VERIFY":
             await self.web_login_verify(conn, data)
         elif not me:
             await conn.send({"type": "AUTH_REQUIRED"})
+        elif t == "QR_LINK_CONFIRM":
+            await self.on_qr_confirm(conn, data)
+        elif t == "WEB_LOGOUT":
+            if conn.kind == "web":
+                await self.drop_web_session(str(data.get("web_token") or ""))
+        elif t in ("SYNC_REQUEST", "SYNC_MEDIA_REQUEST", "SYNC_SNAPSHOT", "SYNC_MEDIA", "SYNC_MEDIA_ERROR"):
+            await self.on_sync(conn, data, t)
         elif t == "FCM_REGISTER_TOKEN":
             tok = data.get("fcm_token")
             if tok:
@@ -2580,10 +3352,13 @@ class Server(Hub):
             await self.on_send_message(conn, data, group=True)
         elif t == "MESSAGE_DELIVERED":
             s = data.get("sender_id")
+            if conn.kind != "web" and data.get("message_id"):
+                await self.drop_pending(me, {data.get("message_id")})   # l'APK l'a reçu : fin du transit
             if s and self.resolve(s) != me:
                 await self.send_to_user(s, {"type": "MESSAGE_DELIVERED", "message_id": data.get("message_id"),
                                             "receiver_id": me, "delivered_at": data.get("delivered_at", now)})
         elif t == "READ_RECEIPT":
+            await self.echo_read(conn, data)
             s = data.get("sender_id")
             if s and self.resolve(s) != me:
                 await self.send_to_user(s, {"type": "MESSAGE_READ", "message_id": data.get("message_id"),
@@ -2604,6 +3379,11 @@ class Server(Hub):
             who = data.get("user_id") or data.get("sender_id")
             if who and self.resolve(who) == me:
                 await self.touch_user(me, data)
+                u = self.users.get(me, {})
+                await self.deliver(me, {"type": "PROFILE_SYNC", "user_id": me, "name": u.get("name", ""),
+                                        "first_name": u.get("prenom", ""), "last_name": u.get("nom", ""),
+                                        "handle": u.get("handle", ""), "phone": u.get("phone", ""),
+                                        "avatar_base64": data.get("avatar_base64") or ""}, exclude=conn)
             tgt = data.get("target_id") or data.get("receiver_id")
             if tgt:
                 await self.send_to_user(tgt, data)
@@ -2620,15 +3400,16 @@ class Server(Hub):
         elif t in RTC_TYPES:
             tgt = self.resolve(data.get("receiver_id") or "")
             if tgt and tgt != me:
-                if not await self.deliver(tgt, data) and tgt in self.call_queue:
+                if not await self.deliver_call(tgt, data, data.get("call_id") or "") and tgt in self.call_queue:
                     self.queue_call_packet(tgt, data)
         elif t == "UPDATE_EPHEMERAL_SETTINGS":
             if data.get("receiver_id"):
                 await self.deliver(data["receiver_id"], {
                     "type": "EPHEMERAL_SETTINGS_UPDATED", "conversation_id": data.get("conversation_id"),
                     "ephemeral_duration_ms": data.get("ephemeral_duration_ms", 0)})
-        elif t in ("CONVERSATIONS_REQUEST", "HISTORY_REQUEST", "FILE_REQUEST", "STATUSES_REQUEST",
-                   "CALLS_REQUEST", "LOOKUP_PHONE", "CONVERSATION_READ"):
+        elif t == "CONVERSATION_READ":
+            await self.echo_read(conn, data)
+        elif t in ("FILE_REQUEST", "STATUSES_REQUEST", "LOOKUP_PHONE", "CONTACTS_REQUEST"):
             await self.on_web_query(conn, data, t)
         # types inconnus : ignorés silencieusement (compatibilité)
 
@@ -2640,6 +3421,9 @@ class Server(Hub):
                       "Sec-WebSocket-Accept: %s\r\n\r\n" % accept).encode())
         await writer.drain()
         conn = Conn(reader, writer)
+        xff = headers.get("x-forwarded-for", "").split(",")[0].strip()
+        peer = writer.get_extra_info("peername")
+        conn.ip = xff or (peer[0] if peer else "?")
         self.all_conns.add(conn)
         try:
             while conn.alive:
@@ -2663,9 +3447,13 @@ class Server(Hub):
         finally:
             uid = conn.uid
             self.all_conns.discard(conn)
+            if conn.role == "sms_gateway":
+                self.gateways.discard(conn)
+                log.info("Passerelle SMS déconnectée : %s", conn.device_id)
             self.unregister(conn)
             await conn.close()
-            if uid and uid not in self.conns:
+            if uid and conn.kind != "web" and not self.has_apk(uid):
+                await self.deliver(uid, {"type": "DEVICE_STATUS", "phone_online": False}, kinds="web")
                 await self.presence(uid, False)
 
     def http_reply(self, writer, status: str, ctype: str, body: bytes, extra: str = "",
@@ -2700,7 +3488,11 @@ class Server(Hub):
             elif path in ("/health", "/api/health"):
                 body = json.dumps({"status": "online", "service": "dnk-drive-server", "version": VERSION,
                                    "storage": self.store.b.name, "online_users": len(self.conns),
-                                   "known_users": len(self.users),
+                                   "known_users": len(self.users), "retention_days": CONF["retention_days"],
+                                   "message_retention_days": CONF["message_retention_days"],
+                                   "last_purge": self.last_purge, "fcm_last": self.fcm_last,
+                                   "sms_gateways": len(self.gateway_alive()),
+                                   "otp_channel": CONF.get("otp_channel"),
                                    "pending_writes": sum(1 for d in self.store.cache.values() if d["dirty"]),
                                    "last_flush_ok_s_ago": int(time.time() - self.store.last_flush_ok),
                                    "fcm": bool(self.gas and await run_blocking(self.gas.fcm)),
@@ -2738,15 +3530,15 @@ class Server(Hub):
                     await c.close()
                 else:
                     await c.ping()
+            await self.sms_housekeeping()
             for uid in [u for u, q in self.call_queue.items() if q and time.time() - q[-1][0] > 90]:
                 self.call_queue.pop(uid, None)
 
 
 async def main():
     gas: Optional[GasClient] = None
-    local_root = os.path.abspath(CONF["local_dir"])
-    os.makedirs(local_root, exist_ok=True)
     backend: Any = None
+    local_root = None
 
     if CONF["gas_secret"]:
         gas = GasClient(CONF["gas_url"], CONF["gas_secret"])
@@ -2756,24 +3548,47 @@ async def main():
             backend = DriveBackend(gas)
         except Exception as e:
             log.error("Configuration GAS/Drive inutilisable : %s", e)
-            if not CONF["allow_local_fallback"]:
-                log.error("Arrêt. Corrigez la configuration dans la page du GAS (ou DNK_ALLOW_LOCAL_FALLBACK=1 pour tester en local).")
-                sys.exit(1)
-    else:
-        log.warning("DNK_GAS_SECRET absent : mode LOCAL (données dans %s). Le secret est affiché dans la page du GAS.", local_root)
     if backend is None:
+        if not CONF["gas_secret"]:
+            log.error("Aucun secret GAS : placez dnk_server.conf (ou msg.conf si vous avez renommé le fichier) à côté du "
+                      "script, ou définissez DNK_GAS_SECRET. Dossier courant : %s", os.getcwd())
+        if not CONF["allow_local_fallback"]:
+            log.error("Drive indisponible : le serveur n'écrit JAMAIS de fichier sur place. Renseignez DNK_GAS_URL et "
+                      "DNK_GAS_SECRET (secret affiché dans la page du GAS) et vérifiez la configuration Drive. "
+                      "(Mode test local explicite : DNK_ALLOW_LOCAL_FALLBACK=1.)")
+            sys.exit(1)
+        local_root = os.path.abspath(CONF["local_dir"])
+        os.makedirs(local_root, exist_ok=True)
+        log.warning("MODE TEST LOCAL explicite : données écrites dans %s", local_root)
         backend = LocalBackend(os.path.join(local_root, "storage"))
 
-    store = Store(backend, os.path.join(local_root, "journal.jsonl"), CONF["flush_interval"])
-    await store.init()
+    store = Store(backend, os.path.join(local_root, "journal.jsonl") if local_root else None, CONF["flush_interval"])
+    try:
+        await store.init()
+    except Exception as e:
+        msg = str(e)
+        try:   # diagnostic : quels droits porte réellement le jeton fourni par le GAS ?
+            tok = (await run_blocking(gas.drive)).get("access_token", "") if gas else ""
+            ti = json.loads(urllib.request.urlopen("https://oauth2.googleapis.com/tokeninfo?access_token=" + urllib.parse.quote(tok), timeout=15).read())
+            log.error("Droits du jeton GAS : %s", ti.get("scope", "?"))
+        except Exception as e2:
+            log.error("Diagnostic du jeton impossible : %s", e2)
+        if "insufficient authentication scopes" in msg.lower() or "Insufficient Permission" in msg:
+            log.error("Le jeton fourni par le GAS n'a pas l'autorisation Drive (scopes insuffisants).\n"
+                      "  -> Dans l'éditeur Apps Script : exécutez la fonction authorizeDrive_ (ou setup), acceptez les "
+                      "autorisations « Google Drive », puis Déployer > Gérer les déploiements > Modifier > Nouvelle version > Déployer.\n"
+                      "  -> Vérifiez que le Code.gs déployé est la dernière version (celle qui contient authorizeDrive_).")
+        else:
+            log.error("Initialisation du stockage Drive impossible : %s", msg[:400])
+        sys.exit(1)
     srv = Server(store, gas)
-    srv.all_conns = set()
     await srv.load()
 
     server = await asyncio.start_server(srv.handle_client, CONF["host"], CONF["port"], limit=2 ** 20)
     log.info("DnK Messenger %s — stockage : %s — http://%s:%d  (WebSocket : /ws)",
              VERSION, backend.name.upper(), CONF["host"], CONF["port"])
-    tasks = [asyncio.create_task(store.flush_loop()), asyncio.create_task(srv.keepalive_loop())]
+    tasks = [asyncio.create_task(store.flush_loop()), asyncio.create_task(srv.keepalive_loop()),
+             asyncio.create_task(srv.purge_loop())]
     if CONF["web_enabled"]:
         for ip in ICON_SPECS:  # préchauffage en arrière-plan (génération unique, ensuite en cache)
             tasks.append(asyncio.create_task(run_blocking(get_icon, ip)))
