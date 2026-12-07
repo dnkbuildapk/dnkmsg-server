@@ -228,7 +228,7 @@ const field = (label, name, attrs = '') => `<label>${label}<input name="${name}"
 const btn = (i, t, extra = '') => `<button ${extra}>${icon(i)}${t}</button>`;
 const card = (title, body) => `<div class="card"><h2>${title}</h2>${body}</div>`;
 
-const PAY = [['Reçu le','recuLe'],['Numéro','numero'],['Expéditeur','nom'],['Montant', r => esc(r.montant + ' ' + r.devise)],['Référence','reference'],['ID transaction','transactionId'],['Statut', r => chip(r.statut)],['Confirmation', r => chip(r.confirmation)]];
+const PAY = [['N° DnK','id'],['Reçu le','recuLe'],['Numéro','numero'],['Expéditeur','nom'],['Montant', r => esc(r.montant + ' ' + r.devise)],['Référence','reference'],['ID transaction','transactionId'],['Statut', r => chip(r.statut)],['Confirmation', r => chip(r.confirmation)]];
 
 function onForm(id, fn) {
   $(id).onsubmit = async e => {
@@ -331,7 +331,7 @@ function adminWizard(box, admin) {
 const TABS = {
   dashboard: ['Tableau de bord', 'home', async put => {
     const s = DATA.stats;
-    put(`<div class="grid" id="stats">${[['Paiements du jour', s.paiementsJour], ['Montant du jour (XAF)', s.montantJour], ['Transmissions en attente', s.enAttente], ['Anomalies', s.anomalies]]
+    put(`<div class="grid" id="stats">${[['Paiements du jour', s.paiementsJour], ['Montant du jour', s.montantJour + ' XAF'], ['En attente', s.enAttente], ['Anomalies', s.anomalies]]
       .map(x => `<div class="card stat">${x[0]}<strong>${esc(x[1])}</strong></div>`).join('')}</div>` + card('Derniers paiements', table(PAY, DATA.paiements)));
   }],
 
@@ -357,7 +357,7 @@ const TABS = {
     const cols = [['Application','nom'],['Code','code'],['URL','url'],['Actif', r => chip(r.actif)]];
     if (can) cols.push(['', r => btn('edit','Modifier',`class="tonal small" data-edit="${esc(r.id)}"`)]);
     put((can ? card('Application', `<form id="f" class="grid"><input type="hidden" name="id">${field('Nom de l\'application','nom','required')}${field('Code de routage','code','required inputmode="numeric" pattern="[0-9]+"')}${field('URL de l\'application','url','required type="url"')}<label>Actif<select name="actif"><option>OUI</option><option>NON</option></select></label>${btn('save','Enregistrer')}${btn('refresh','Nouveau','type="button" id="reset" class="tonal"')}</form>`) : '') +
-      card('Applications configurées', table(cols, items)));
+      card('Applications configurées', table(cols, items)) + '<p class="count">Chaque paiement est envoyé à toutes les applications actives (référence 1).</p>');
     if (!can) return;
     const f = $('#f');
     onForm('#f', async d => { await secure('route_save', d, 'Enregistrer le routage ' + d.code + ' - ' + d.nom); toast('Routage enregistré'); await reload('routages'); });
@@ -385,12 +385,12 @@ const TABS = {
   }],
 
   simulations: ['Réajuster un paiement', 'play', async put => {
-    const form = `<form id="f" class="grid"><label>Application (code)<select name="reference" required>${DATA.routes.filter(r => r.actif === 'OUI').map(r => `<option value="${esc(r.code)}">${esc(r.code + ' - ' + r.nom)}</option>`).join('')}</select></label>${field('Numéro du payeur','numero','required inputmode="tel"')}${field('Montant à transmettre','montant','required type="number" min="1" step="any"')}${field('Motif','motif','required')}${field('ID de la transaction d\'origine','origine','required')}<label><input type="checkbox" name="verifie" required>Réclamant vérifié et justificatifs contrôlés</label>${btn('play','Transmettre')}</form><p class="count">Seuls le code, le numéro et le montant sont envoyés à l'application. Le motif et l'ID d'origine restent dans DnK Payment.</p>`;
+    const form = `<form id="f" class="grid"><label>Application (code)<select name="reference" required>${DATA.routes.filter(r => r.actif === 'OUI').map(r => `<option value="${esc(r.code)}">${esc(r.code + ' - ' + r.nom)}</option>`).join('')}</select></label>${field('Numéro du payeur','numero','required inputmode="tel"')}${field('Montant à transmettre','montant','required type="number" min="1" step="any"')}${field('Motif','motif','required')}${field('ID de transaction ou N° DnK d\'origine (facultatif, 0 si aucun)','origine','placeholder="0"')}<label><input type="checkbox" name="verifie" required>Réclamant vérifié et justificatifs contrôlés</label>${btn('play','Transmettre')}</form><p class="count">Le JSON (référence 1, numéro, montant, token) est envoyé à toutes les applications actives. L'application choisie n'est conservée que dans l'historique, avec le motif et l'origine.</p>`;
     put((DATA.moi.peutSimuler ? card('Nouveau réajustement', form) : '') +
-      card('Historique des réajustements', table([['Date','date'],['Administrateur','admin'],['Code','reference'],['Numéro','numero'],['Montant','montant'],['Motif','motif'],['Origine','origine'],['Transmission','transmissionId']], DATA.simulations)));
+      card('Historique des réajustements', table([['Date','date'],['Administrateur','admin'],['Application', r => esc((r.reference ? r.reference + ' - ' : '') + (r.application || ''))],['Numéro','numero'],['Montant','montant'],['Motif','motif'],['Origine','origine'],['Transmission','transmissionId']], DATA.simulations)));
     if (!DATA.moi.peutSimuler) return;
     onForm('#f', async d => {
-      const r = await secure('simulate', { ...d, verifie: d.verifie === 'on' }, `Transmettre ${d.montant} XAF pour ${d.numero} (code ${d.reference})`);
+      const r = await secure('simulate', { ...d, verifie: d.verifie === 'on' }, `Transmettre ${d.montant} XAF pour ${d.numero} à toutes les applications (suivi : code ${d.reference})`);
       toast('Réajustement : ' + r.statut); await reload('simulations');
     });
   }],
