@@ -284,48 +284,47 @@ function matches(p, f) {
 
 const check = (name, label, on) => `<label><input type="checkbox" name="${name}" ${on ? 'checked' : ''}>${label}</label>`;
 
-// Formulaire administrateur : une etape a la fois
+// Ajout : numero DnK USER, verification, droits. Modification : droits seulement.
 function adminWizard(box, admin) {
   const a = admin || {};
-  const steps = [['Nom','nom','text'], ['Prénom','prenom','text'], ['Email','email','email'], ['Numéro de téléphone','telephone','tel']];
-  const all = steps.length + 1;
-  box.innerHTML = `<h2>${admin ? 'Modifier un administrateur' : 'Créer un administrateur'}</h2><form id="wiz" novalidate>` +
-    steps.map((s, i) => `<div class="step" data-step="${i}"><p>Étape ${i + 1} sur ${all}</p>${field(s[0], s[1], `type="${s[2]}" value="${esc(a[s[1]] || '')}" required`)}</div>`).join('') +
-    `<div class="step" data-step="${steps.length}"><p>Étape ${all} sur ${all} : droits</p><div class="checks">
-      ${check('gestionUsers', 'Gestion des utilisateurs (créer, modifier, supprimer, bloquer, débloquer)', a.gestionUsers === 'OUI')}
+  box.innerHTML = `<h2>${admin ? 'Modifier les droits' : 'Ajouter un administrateur'}</h2><form id="wiz" novalidate>` +
+    (admin ? '' : `<div class="step" data-step="0"><p>Étape 1 sur 2</p>${field('Numéro de téléphone (compte DnK USER)', 'telephone', 'type="tel" inputmode="tel" required')}</div>`) +
+    `<div class="step" data-step="1"><p id="who2">${admin ? esc(a.prenom + ' ' + a.nom + ' - ' + a.telephone) : ''}</p>${admin ? '' : '<p>Étape 2 sur 2 : droits</p>'}<div class="checks">
+      ${check('gestionUsers', 'Gestion des utilisateurs (ajouter, modifier, supprimer, bloquer, débloquer)', a.gestionUsers === 'OUI')}
       ${check('gestionRoutage', 'Gestion du routage', a.gestionRoutage === 'OUI')}
       ${check('peutSimuler', 'Réajuster un paiement', a.peutSimuler === 'OUI')}</div></div>
     <div class="actions" style="margin-top:16px"><button type="button" class="tonal" id="prev">Précédent</button><button id="next"></button><button type="button" class="tonal" id="cancel">Annuler</button></div></form>`;
   const f = box.querySelector('form');
-  let i = 0;
+  let i = admin ? 1 : 0;
   const go = (n, focus) => {
     i = n;
     f.querySelectorAll('[data-step]').forEach(s => s.hidden = Number(s.dataset.step) !== i);
-    f.querySelector('#prev').hidden = i === 0;
-    f.querySelector('#next').textContent = i < steps.length ? 'Suivant' : (admin ? 'Enregistrer' : 'Créer');
+    f.querySelector('#prev').hidden = i === 0 || !!admin;
+    f.querySelector('#next').textContent = i === 0 ? 'Suivant' : (admin ? 'Enregistrer' : 'Ajouter');
     const input = f.querySelector(`[data-step="${i}"] input`);
-    if (focus) input.focus();
+    if (focus && input) input.focus();
   };
-  f.querySelector('#prev').onclick = () => go(i - 1, true);
+  f.querySelector('#prev').onclick = () => go(0, true);
   f.querySelector('#cancel').onclick = () => show('admins');
   f.onsubmit = async e => {
     e.preventDefault();
-    if (i < steps.length) {
-      const input = f.elements[steps[i][1]];
-      input.value = input.value.trim();
-      if (input.reportValidity()) go(i + 1, true);
-      return;
-    }
-    const d = Object.fromEntries(new FormData(f)), b = f.querySelector('#next');
-    ['gestionUsers','gestionRoutage','peutSimuler'].forEach(k => d[k] = d[k] === 'on');
+    const b = f.querySelector('#next');
+    if (b.disabled) return;
     b.disabled = true;
     try {
-      if (a.id) await secure('admin_save', { ...d, id: a.id }, 'Modifier le compte de ' + a.prenom + ' ' + a.nom);
+      if (i === 0) {
+        const r = await api('admin_lookup', { telephone: f.elements.telephone.value.trim() });
+        $('#who2').textContent = `${r.user.prenom} ${r.user.nom} - ${r.user.telephone}` + (r.user.email ? ` - ${r.user.email}` : '');
+        return go(1, true);
+      }
+      const d = Object.fromEntries(new FormData(f));
+      ['gestionUsers','gestionRoutage','peutSimuler'].forEach(k => d[k] = d[k] === 'on');
+      if (a.id) await secure('admin_save', { id: a.id, gestionUsers: d.gestionUsers, gestionRoutage: d.gestionRoutage, peutSimuler: d.peutSimuler }, 'Modifier les droits de ' + a.prenom + ' ' + a.nom);
       else await api('admin_save', d);
       toast('Compte enregistré'); await reload('admins');
-    } catch (err) { b.disabled = false; }
+    } catch (err) {} finally { b.disabled = false; }
   };
-  go(0, !!admin);
+  go(i, !!admin);
 }
 
 const TABS = {
@@ -403,11 +402,36 @@ const TABS = {
     put(card('Journal', table([['Date','date'],['Type','type'],['Acteur','acteur'],['Détail','detail']], DATA.logs)));
   }],
 
+  compte: ['Mon compte', 'lock', async put => {
+    const me = DATA.moi;
+    if (me.id === 'MAITRE') return put(card('Mon compte', `<p>Le compte principal n'a pas de compte DnK USER.</p>`));
+    put(card('Coordonnées actuelles', `<p>Numéro : ${esc(me.telephone)}</p><p>Email : ${esc(me.email || '-')}</p>`) +
+      card('Modifier mon numéro ou mon email', `<div id="chg"><form id="f" class="grid">${field('Nouveau numéro (facultatif)','new_telephone','type="tel" inputmode="tel"')}${field('Nouvel email (facultatif)','new_email','type="email"')}<label>Recevoir le code par<select name="channel"><option value="sms">SMS au numéro actuel</option>${me.email ? '<option value="email">Email actuel</option>' : ''}</select></label>${btn('send','Envoyer le code')}</form></div><p class="count">Le code est envoyé par DnK USER à vos coordonnées actuelles. Rien n'est modifié avant sa saisie.</p>`));
+    onForm('#f', async d => {
+      const r = await api('contact_request', d);
+      dirty = true;
+      $('#chg').innerHTML = `<p>${r.channel === 'email' ? 'Code envoyé par email.' : 'Code envoyé par SMS.'}</p><div class="otp"><span></span><span></span><span></span><span></span><input id="chgCode" type="tel" inputmode="numeric" maxlength="4" autocomplete="one-time-code" aria-label="Code de vérification"></div><p id="chgState" role="status"></p><button type="button" class="tonal" id="chgBack">Recommencer</button>`;
+      const input = $('#chgCode'), cells = [...$('#chg').querySelectorAll('.otp span')], state = $('#chgState');
+      const paint = () => cells.forEach((c, i) => { c.textContent = i < input.value.length ? '•' : ''; c.classList.toggle('cur', i === Math.min(input.value.length, 3)); });
+      let busy = false;
+      input.oninput = async () => {
+        input.value = input.value.replace(/\D/g, '').slice(0, 4); paint();
+        if (busy || input.value.length < 4) return;
+        busy = true; input.readOnly = true; state.textContent = 'Vérification...';
+        try { await api('contact_confirm', { code: input.value }); toast('Coordonnées modifiées'); await reload('compte'); return; }
+        catch (e) { input.value = ''; paint(); state.textContent = ''; }
+        busy = false; input.readOnly = false;
+      };
+      $('#chgBack').onclick = () => show('compte');
+      paint(); input.focus();
+    });
+  }],
+
   admins: ['Administrateurs', 'users', async put => {
     const items = DATA.admins, me = DATA.moi, can = me.gestionUsers;
     const cols = [['Nom','nom'],['Prénom','prenom'],['Email','email'],['Téléphone','telephone'],['Utilisateurs', r => chip(r.gestionUsers)],['Routage', r => chip(r.gestionRoutage)],['Réajustement', r => chip(r.peutSimuler)],['État', r => chip(r.actif === 'OUI' ? 'ACTIF' : 'BLOQUÉ')]];
     if (can) cols.push(['Actions', r => { const id = `data-id="${esc(r.id)}"`; return '<div class="actions">' + btn('edit','Modifier',`class="tonal small" data-act="edit" ${id}`) +
-      (r.id === me.id ? '' : btn('lock', r.actif === 'OUI' ? 'Bloquer' : 'Débloquer', `class="small" data-act="block" ${id}`) + btn('trash','Supprimer',`class="tonal small" data-act="delete" ${id}`)) + '</div>'; }]);
+      (r.id === me.id || r.email === 'dnkbuildapk@gmail.com' ? '' : btn('lock', r.actif === 'OUI' ? 'Bloquer' : 'Débloquer', `class="small" data-act="block" ${id}`) + btn('trash','Supprimer',`class="tonal small" data-act="delete" ${id}`)) + '</div>'; }]);
     put((can ? '<div class="card" id="wizard"></div>' : '') + card('Comptes', table(cols, items)));
     if (!can) return;
     adminWizard($('#wizard'));
@@ -500,7 +524,7 @@ code.oninput = async () => {
 $('#main').addEventListener('input', e => { if (!e.target.matches('[data-find]')) dirty = true; });
 // Mise a jour en arriere-plan, sans effacer une saisie en cours
 setInterval(async () => {
-  if (!token || document.hidden) return;
+  if (!token) return;
   try { await refresh(); } catch (e) { return; }
   const find = document.querySelector('#main [data-find]');
   if (token && !dirty && find && !find.value && document.activeElement !== find) {
